@@ -1075,7 +1075,10 @@ separately, so the buttons render disabled and say so.
 mark the new screen; the same code built internally as 1.8.1 (Diagnostics,
 report, About mark, gpu_gate sibling fix) and 1.9.0 (dashboard), neither of
 which was ever published. The tag points at the release commit; the GitHub
-release carries `ExStarModManager_2.0.0.exe` and `HOWTO-INSTALL.txt`.
+release carries `ExStarModManager_2.0.0.exe` and `HOWTO-INSTALL.txt`, and both
+were downloaded back and hashed against the release-notes table before this
+line was written (exe `bd5f25db..c73dbc9`, HOWTO `5b9e81b7..0b15f737`) - the
+hashes in the release notes are the hashes of the artifacts.
 
 ## Open regressions
 
