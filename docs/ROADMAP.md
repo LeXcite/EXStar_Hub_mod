@@ -33,7 +33,7 @@ not included in git).
 | laser50 | 1.1.0 | 25+25 laser lines (plane-id remap) + `50 lines` caption |
 | gpu_gate | 1.0.0 | integrated GPUs pass the startup GPU check (one memory byte) |
 | selective_mesh | 1.8.0 | eye-icon driven common-mesh selection (session ini keyed by scan uuid and shared across processes, meta-object eye watch, hook allowlists); 1.5.1+ reads command arguments as pure memory (no Qt calls in the hook), 1.5.2-1.5.5 use the `QStringList` layout measured against the shipped Qt (`tools/qlist_lab.c`); 1.5.6 reads nested command values and proved the viewport half has nothing to intercept (see 2026-11-25 below); 1.5.8 kept a hidden scan hidden on screen across the environment switch - that re-apply hangs the hub, so it is off by default since 1.6.1; 1.6.0 = renamed Selective Mesh; 1.6.2 = the map walk of a watched scene command is hard-bounded (it could spin forever on a non-map argument and hang the hub) - live-verified 2026-11-26; 1.7.0 = a merge this module would leave empty runs as if all eyes were open, reading the merge's own scan list out of the caller's registers (`merge_list.h`, proven by `tools/merge_list_lab.c`); 1.7.1 = that guard accepts the register block on its content, not on an assumed register name (the first live run falsified `rcx == self`); 1.7.2 = `RegCtx` field names match the measured block order - live-verified 2026-11-26 (all eyes hidden -> full mesh, one eye shown -> only visible scans); 1.8.0 = the eye is the only interface: folder/name identity, the `.map.txt` roster, the `merge-select.ini` migration and the vendor `QString` getters are gone, exclusions are dropped when the hub starts (a fresh session shows every scan, like the vendor itself) |
-| ExStarModManager | 1.8.0 | manager: enabling modules, installing/updating payload, resizable window; 1.4.0 = redesigned owner-drawn dark UI (Interface/Scanner/Settings pages, custom dark scrollbar, no native chrome); 1.6.4+ never rewrites the sibling whitelist (one exception: 1.6.9 renames the `merge_select` token of a hand-made list, never adds one); 1.6.9 removes the legacy `merge_select` files and carries its settings to `selective_mesh`; 1.7.0 drops the Selective Mesh "Scan roster" / "Open folder" buttons and the roster window (the eye in the hub is the module's only interface); 1.7.1 retires fps and deletes a leftover `modules\fps.dll` + its `modules.ini` section through the legacy list; 1.7.2 does the same for fitfill; 1.8.0 = **the card is the whole switch**: `writeSiblingKeys()` recomputes `[host] sibling_all`/`sibling_modules` from the toggles on every install and remove, the dead `needsSiblings` field becomes `siblingCapable` (a proven capability, held only by `marker_quality` and `selective_mesh`), `migrateRenamedIds()` is dropped with the authoritative writer back in place, a leftover `marker_inframe` is deleted through the legacy list, and an unknown CLI option (the retired `--scale`) is reported instead of ignored; six modules |
+| ExStarModManager | 2.0.0 | manager: enabling modules, installing/updating payload, resizable window; 1.4.0 = redesigned owner-drawn dark UI (Interface/Scanner/Settings pages, custom dark scrollbar, no native chrome); 1.6.4+ never rewrites the sibling whitelist (one exception: 1.6.9 renames the `merge_select` token of a hand-made list, never adds one); 1.6.9 removes the legacy `merge_select` files and carries its settings to `selective_mesh`; 1.7.0 drops the Selective Mesh "Scan roster" / "Open folder" buttons and the roster window (the eye in the hub is the module's only interface); 1.7.1 retires fps and deletes a leftover `modules\fps.dll` + its `modules.ini` section through the legacy list; 1.7.2 does the same for fitfill; 1.8.0 = **the card is the whole switch**: `writeSiblingKeys()` recomputes `[host] sibling_all`/`sibling_modules` from the toggles on every install and remove, the dead `needsSiblings` field becomes `siblingCapable` (a proven capability, held only by `marker_quality`, `selective_mesh` and - since the fix below - `gpu_gate`), `migrateRenamedIds()` is dropped with the authoritative writer back in place, a leftover `marker_inframe` is deleted through the legacy list, and an unknown CLI option (the retired `--scale`) is reported instead of ignored; **2.0.0** (first MAJOR, the owner's call, built through unpublished internal 1.8.1 + 1.9.0) = the **Scanner** page is a live dashboard: one read-only ssh round trip per poll feeds cards for link/quality (USB NCM first, then AP), SoC + vendor dev-stat temperatures, the SQ52205 battery, fan duty/RPM, AP channel with local-whitelist state, uptime/userdata and a session activity log - no value is ever written back, control buttons (fan, Wi-Fi) render disabled until those modules arrive; plus 1.8.1's Settings > Diagnostics (one switch writes `[host] log` and every installed module's `verbose`, off by default), *Save report* (versions, inis, log tails) and the drawn GitHub mark + link in About, and the gpu_gate sibling-slot fix (its `siblingCapable` restored - see §13); six modules |
 
 Retired: **fps 1.0.0** (2026-11-27, with manager 1.7.1). Live-verified on
 2.0.0-45 and 2.1.0-10, it closes the 2.1.0-14 hub a few seconds into the scan
@@ -320,7 +320,14 @@ repairable after firmware updates.
 
 ### 9. Home-network (STA) assistant + dashboard + log collector
 
-Status: research complete, **no code**. Key facts (details in
+Status: the **read-only dashboard shipped with manager 2.0.0** (live
+verification in
+[scanner-data-surface-2026-11-28.md](research/scanner-data-surface-2026-11-28.md)
+§10) - the Scanner page now shows link/quality (USB NCM first, then AP),
+temperatures, battery, fan, AP channel and a session journal over one
+read-only ssh round trip; control (fan curve, Wi-Fi) is deliberately not
+part of it yet. The remaining parts of the card - STA assistant, log
+collector - are **no code**. Key facts (details in
 [scanner-hub-module.md](research/scanner-hub-module.md)):
 
 - the scanner's AP→STA capability is vendor firmware (key daemon +
@@ -916,6 +923,160 @@ view, so removing the entry is a safety net rather than the normal route.
 tree before this line was written - the hashes in the release notes are the
 hashes of the artifacts.
 
+### 13. gpu_gate did nothing on the real iGPU machine - fixed in manager 2.0.0
+
+**Symptom.** The Radeon 780M field machine, card ON: the splash still stops at
+the stock "requires NVIDIA GeForce RTX 3060 Laptop GPU / Vulkan 1.2" dialog and
+quits. `mod.log` shows `gpu_gate v1.0.0 armed in pid=...` for the hub only; the
+scanservice host line says either `skipping 'gpu_gate' (not in sibling
+whitelist)` - or, with only gpu_gate's card enabled, `sibling_all` is 0 and
+scanservice never wakes the host at all.
+
+**Cause.** The byte this module flips belongs to a function that runs **only
+inside `scanservice.exe`**: the hub publishes `checkCuda`, the wrapper plugin in
+scanservice calls `Sn3DSpeckleNew::device_detect`, and the hub just consumes the
+returned `errorCode`. Patching the hub's own copy of the DLL - the only place a
+non-sibling module ever loads - is inert. Section 10's rewrite evaluated
+`gpu_gate` together with popup_dim and laser50 as "said TRUE without ever
+having run there", but for gpu_gate that verdict is false: its shipped
+self-test (2026-11-19, gate relaxed at `0x1AB6B5` in **two** processes) ran it
+inside scanservice successfully - on hand-written sibling keys
+(`tools\mrsel11_run2.ps1` lists gpu_gate explicitly). In other words no
+manager-written production configuration since 1.6.3 ever put gpu_gate where its
+byte matters, and every green lab result sat on a hand-edited `modules.ini`.
+The friend's older-version mod was unaffected because it acted directly in the
+scan-service side of the old product instead of going through this whitelist.
+
+**Fix** (shipped in manager 2.0.0): `siblingCapable` restored to TRUE for gpu_gate. The
+safety question the flag also answers is settled by the same record: the module
+has no hooks and no exported-name detours - one SEH-guarded byte write and one
+worker thread - and it ran alone inside scanservice both on 2026-11-19 and
+during the 2.1.0-14 live migration check, while the 2026-11-24 abort belongs to
+hooking modules. Machines installed with 1.8.0 need one run of the new manager
+(any install or remove rewrites the two keys), or a manual
+`sibling_modules = ... ,gpu_gate`.
+
+**Rule this writes into section 10's own rule.** "Enters `sibling_modules` only
+after a proven run in that process" also binds *removals*: taking a flag away
+has to require the same proof as granting one, because for a module whose work
+happens in the sibling process a whitelist miss is not a missing feature - it
+is a silent death of the whole module.
+
+## Batch "one switch for the logs" (2026-11-28) - shipped in manager 2.0.0
+
+**Ask (owner).** A Settings item for extended logging - off by default, switched
+on and off from the window, "so nobody has to edit that switch by hand" - and a
+proper GitHub icon with the project link in the About card.
+
+### 14. Diagnostics: one switch writes both levels of the log
+
+`[host] log` is the single truth for module logging: `host.c` gates every `ExLog`
+call on `g_logging`, so with it at 0 nothing reaches
+`%LOCALAPPDATA%\ExStarHubMods\mod.log` whatever a module asks for. The per-module
+`verbose` key is the second tier (per-call detail: pattern hits, per-scan
+decisions, the marker heartbeat). The new **Diagnostics** card on the Settings
+page writes both - `[host] log` and every installed module's `verbose` - and
+reads them back when the page is entered and on every `refreshChecks()`, so the
+switch shows the files as they are even after a hand edit. The shipped default
+is off: `[host] log = 0` and `verbose = 0` in all six module templates.
+
+The flip is **not** applied by restarting anything. The status line says "takes
+effect when EXStar Hub restarts" and nothing else happens: a manager that killed
+the hub to apply a logging preference would be deciding when a scan may end. The
+switch survives install, remove and *Restore stock*: install adds `[host] log`
+only when the key is absent, and a module's ini template is written only when
+that module's ini does not exist yet.
+
+The control is not a third entry of `g_ctrls[]`: that array is sized by
+`g_modCount`, and `g_ctrls[g_modCount + 2]` is `CTL_SLIDER(0, 0)`, the zoom
+slider. It is a standalone `ExCtrl` with a sentinel index (`DSW_IDX -8`, next to
+the journal's `-7`), so hover, press and paint treat it like any other control
+without touching the module list.
+
+The first build of this card **closed the manager on the first flip**: the
+status text chose its format string with a ternary whose OFF branch had one
+`%ls`, while the argument list started with the module count - `swprintf` read an
+`int` as a pointer. One format string, one argument list, both branches covered;
+the offline click test below is what closed it.
+
+`iniSetKeyFile()` (the flat ini editor behind this switch) now changes the
+**value only**: it keeps the line's indentation, the key and the padding that
+lines the `=` signs up, and the comment behind the value. The earlier version
+wrote `key = value`, which flattened `marker_quality.ini`'s
+`verbose          = 1     ; 0 keeps quiet: ...` line and ate the comment - these
+files are meant to stay readable by hand.
+
+### 15. Save report: the file a bug report should carry
+
+One click writes a UTF-8 (BOM) text file - Desktop first, then `%LOCALAPPDATA%`,
+then `%WINDIR%`, each candidate opened for real instead of assumed writable - and
+selects it in Explorer. It holds: manager, host and vendor versions, Windows
+build, machine name, the application folder, the raw `modules.ini`, every
+installed module's ini, the last 256 KB of `mod.log`, the last 64 KB of the
+manager journal, and the project URL at the end. The host version is read back
+from the newest `ExStarRec host <ver>` banner line in `mod.log` - the copy that
+actually ran - not from the manager's own table.
+
+Nothing beyond what the logs already hold: no scan data, no project names, no
+account information. `UBR` is read as the `REG_DWORD` it is (a string query left
+the line reading `26300.?`), and a build >= 22000 is reported as Windows 11,
+because `ProductName` still says "Windows 10" there.
+
+### 16. About: the GitHub mark is drawn, not pasted
+
+The mark is the official simple-icons octocat path (24x24 viewBox, `M`/`C` only)
+compiled into `src/ghpath.h` and filled through GDI+ `AddBeziers`, so it stays
+crisp at any UI zoom and adds no bitmap to the single-file exe.
+`tools/ghpath_lab.c` is the offline check - it parses the same literal and prints
+the figure count, the segment count and the bounding box (one closed figure, 25
+cubics, 24.000 x 23.498); it caught a literal that had silently lost four
+spaces. The row answers even while a job has the rest of the page disabled,
+because opening a browser writes nothing.
+
+**Verified offline** (asInvoker test build against a copy of the install tree in
+TEMP): both flips wrote `[host] log` and all six `verbose` keys in both
+directions, `marker_quality.ini`'s padding and trailing comment survived, the
+manager stayed up through both flips and the report, and the report came out as
+one readable 273 KB text with every section. **Live check owed by the owner**:
+switch ON, restart the hub, `mq:` lines appear in `mod.log`; switch OFF, restart,
+silence.
+
+## Batch "scanner live dashboard" (2026-11-28) - manager 2.0.0, CLOSED
+
+The Scanner page stopped being a placeholder: it is now the read-only half of
+roadmap item 9, laid out to an approved HTML mockup (`scanner_ui_mockup.html`,
+kept in the repo as the design authority). One ssh shell line per poll
+(`SCAN_TELE_CMD`: `echo KEY=$(cat node)` reads plus the tail of the vendor
+log) costs the whole dashboard a single connection; USB NCM `192.168.40.3` is
+tried first, then the AP `192.168.42.3`, and the last good transport is tried
+first after that. The thread polls only while the page is visible (5 s healthy,
+12 s after a failure), a double-click nudges an immediate probe, and the
+Activity card journals state transitions. Nothing is ever written to the
+scanner - the fan and Wi-Fi control modules that will add those buttons arrive
+separately, so the buttons render disabled and say so.
+
+* Provenance of every displayed value, the full read-only verification
+  checklist and the live run-through:
+  [scanner-data-surface-2026-11-28.md](research/scanner-data-surface-2026-11-28.md);
+  two devices facts worth repeating: the `Shining3d-power` supply class entry
+  is a kernel test stub and is never shown, and the vendor fan loop tops out
+  near 14 200 rpm.
+* Live-verified by the owner 2026-11-28 over USB NCM: 91 % link, 36.0 °C SoC,
+  battery 83 % / 4.053 V / +0.18 A, fan 5 789 rpm @ duty 102, AP `ENABLED`
+  ch 40 inside the local whitelist, journal transitions recorded; the AP
+  address was down and the transport fallback showed exactly the planned
+  per-attempt diagnostics (`usb rc=... | ap rc=...`).
+* Pre-release pass: journal snapshot and telemetry publish moved fully under
+  the critical section (the painter can no longer read a half-filled struct),
+  card-plate/bar/KPI boilerplate deduplicated, dead fields removed; debug and
+  release builds clean, GUI smoke pixel-identical to the verified layout.
+
+**Shipped as v2.0.0** (2026-11-28) - the first MAJOR bump, the owner's call to
+mark the new screen; the same code built internally as 1.8.1 (Diagnostics,
+report, About mark, gpu_gate sibling fix) and 1.9.0 (dashboard), neither of
+which was ever published. The tag points at the release commit; the GitHub
+release carries `ExStarModManager_2.0.0.exe` and `HOWTO-INSTALL.txt`.
+
 ## Open regressions
 
 | Item | Since | Status |
@@ -924,6 +1085,7 @@ hashes of the artifacts.
 | selective_mesh labels a kept scan "scan id unreadable (fail-open)" | since the 1.4.x reason table | found while reading the 2.1.0-14 merge log (2026-11-27): `decideCloud()` starts `why` at `WHY_NOID` and only overwrites it when a scan is hidden, so a scan nobody ever hid is reported with the fail-open label - while the same line prints its uuid (`gate uuid=6D894BEF-…`). The verdict (`-> include`) is correct; only the word lies, and it makes a healthy log look like a degraded one. Fix is a fifth label ("no eye state") plus a module rebuild and redeploy - not worth a version bump on its own, take it with the next real change |
 | manager window was fixed-size | before 1.3.10 | fixed in manager 1.3.10: `WS_OVERLAPPEDWINDOW` (resizable, minimize, maximize), `WM_SIZE` re-layout of width-dependent controls, `WM_GETMINMAXINFO` floor. Visually confirmed 2026-11-22 during the 1.4.0 UI redesign (any height re-flows the grid; the stock white scrollbar that surfaced at short heights is gone - the only scroll thumb is the custom dark overlay). |
 | the outline's "leave the view" path has never fired in a live run | 1.1.8 | measured 2026-11-28: `restored=0` in every heartbeat of a real scan, because a marker under the scanner is replaced by a new node rather than re-drawn out of view, and the module only ever paints a marker that is in view. So `StateSet::removeUniform` (the hand-back that guarantees nothing stays lit) is a safety net whose trigger has not been observed. It cannot be forced from outside; it shows up the first time a marker is drawn out of view with the entry still on it |
+| gpu_gate did nothing on the iGPU field machine (card ON, stock RTX 3060 dialog) | manager 1.8.0 | **CLOSED by manager 2.0.0**: batch 10 stripped `siblingCapable` from gpu_gate, but its target function runs only inside `scanservice.exe`, so the module stopped reaching the one process where its byte matters - no manager-written whitelist had ever included it since 1.6.3; the lab passes ran on hand-written keys. Flag restored; affected machines need one fresh manager run. Full write-up: batch "the card is the whole switch" §13 |
 | `mod.log` says "ExStarRec host 1.2.0" while the product is 1.8.0 | since the first public snapshot | recorded 2026-11-28: `HOST_VERSION` in `src/host.c` is the host's own number and that file has not changed since the snapshot the public history starts at (8725cf2, manager 1.3.7), so no number is wrong - but a user reading the log has nothing to tell that apart from a stale build. With the next host change: stamp it with the product version, or make the banner line say which manager installed it |
 
 ## Rejected

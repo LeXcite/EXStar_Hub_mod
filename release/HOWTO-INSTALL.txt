@@ -84,6 +84,15 @@ Tunables (per module card, apply after restart)
   the exclusions and merges every scan, because the vendor dead-ends an
   empty selection (Processing stops near 80 %).
 
+Scanner page (view only)
+------------------------
+The Scanner tab shows the connected scanner live: link quality over USB
+or Wi-Fi, temperatures, battery, fan speed, access-point channel and a
+session activity journal. It is strictly read-only - the manager never
+writes anything to the scanner, and the scanner stays fully usable while
+the page is open. The fan and Wi-Fi buttons are shown greyed out until
+their control modules arrive.
+
 Uninstall
 ---------
 Press <Restore stock> (or delete by hand): winmm.dll (the proxy),
@@ -104,7 +113,9 @@ selective_mesh.
 How to see that a module did something
 --------------------------------------
 Every module writes one line to
-%LOCALAPPDATA%\ExStarHubMods\mod.log when it attaches, for example
+%LOCALAPPDATA%\ExStarHubMods\mod.log when it attaches (with the
+Diagnostics switch ON - see below - or [host] log = 1 in modules.ini),
+for example
 "selective_mesh v1.8.0 armed in pid=27920 exe=EXStar Hub.exe". Selective
 Mesh also logs each eye it sees toggled ("eye <uuid> -> HIDDEN") and
 each merge decision ("gate uuid=... -> include|SKIP"), so a scan that
@@ -119,6 +130,24 @@ vendor and the cue stays off instead of painting over it. There is also an
 "mq: in-view cue armed where=..." line, and a periodic heartbeat with
 counters (outline=, restored=, made=, noChannel=, qdisc=, blank=), so "there
 is no blue outline" is answered from the log instead of by guessing.
+
+Logging for a problem report
+----------------------------
+Extended logging is off by default. Settings > Diagnostics has one
+switch for it: ON writes [host] log in modules.ini and verbose in every
+installed module's ini, OFF writes 0 back, so nothing has to be edited
+by hand. It applies when EXStar Hub restarts - the manager only says
+so, it never closes the hub for you.
+
+<Save report> writes one text file to the Desktop and selects it in
+Explorer: manager, host and vendor versions, the Windows build, the
+machine name, modules.ini, every installed module's ini, the tail of
+mod.log and of the manager's own journal. It holds no scan data, no
+project names and no account information. That file is what a problem
+report should carry; the address of the project page is at its end.
+
+With the switch ON and the hub restarted, the lines above appear in
+mod.log; with it OFF and the hub restarted, the file stops growing.
 
 Nothing here modifies vendor files
 ----------------------------------

@@ -22,7 +22,7 @@ verification and failure modes - readable cold, no external context needed.
 | [popup_dim](modules/popup_dim/README.md) | grey veils behind popups become light translucent overlays; the solid grey background of busy overlays (project loading / processing / exiting) becomes frosted glass over the live page - redirected at its single shared source | ✅ live-verified on 2.x (file stamp 3.1.x) through 2.1.0-10 (v1.2.8, 2026-11-18); re-hooked on 2.1.0-14 (2026-11-27) with `verified=5 restored=0 fault=0` on every target |
 | [wallpaper](modules/wallpaper/README.md) | custom application background: the vendor's embedded JPEG in AppUi.dll is replaced in process memory with `modules\wallpaper.jpg` (placed and converted by the Mod Manager); stock wallpaper returns on *Reset* | ✅ live-verified on 2.x (file stamp 3.1.x, v1.0.0); on 2.1.0-14 it fails open as designed - the update deleted the user's `modules\wallpaper.jpg`, so the module logs `no ... wallpaper.jpg - stock wallpaper kept` and declines until the image is placed again |
 | [laser50](modules/laser50/README.md) | the complete 50-line feature, one switch: detours the exported `set_match_plane_id_vulkan` (by name) to widen the plane-id tuple `(3,21,3,21)` → `(0,24,0,24)` so all 25+25 lines reach the cloud, **and** rewrites only the label's argument (`.arg(50)`, translated qsTr source kept) so the Light Source Mode button reads `50 lines`; `7 lines` stays stock | ✅ live-verified on 2.x (file stamp 3.1.x, v1.1.0: 25×25 lines in a real scan + `50 lines` button, EN UI intact); re-hooked on 2.1.0-14 (2026-11-27) - export detour plus `caption ScanPage_E7.dll ... 1 caption(s) rewritten (ok)` |
-| [gpu_gate](modules/gpu_gate/README.md) | run EXStar Hub on integrated GPUs (e.g. a Radeon 780M): the vendor startup gate refuses every non-discrete GPU with a "requires NVIDIA RTX 3060" dialog before the pipeline - pure Vulkan behind it - ever runs; one in-memory byte (`jne`→`ja`) found by a unique instruction pattern lets INTEGRATED/OTHER devices reach the vendor's *own* AMD/NVIDIA checks (which pass them), while VIRTUAL/CPU stay refused; behavior-neutral on machines that already pass | ✅ live-verified on 2.1.0-10 (v1.0.0, 2026-11-19 NVIDIA self-test; the relaxed AMD branch field-verified on 2.0.0-45 on a Radeon 780M); on 2.1.0-14 the pattern resolved at the predicted `Sn3DSpeckleNew.dll` RVA 0x1AB6B5 (2026-11-27) |
+| [gpu_gate](modules/gpu_gate/README.md) | run EXStar Hub on integrated GPUs (e.g. a Radeon 780M): the vendor startup gate refuses every non-discrete GPU with a "requires NVIDIA RTX 3060" dialog before the pipeline - pure Vulkan behind it - ever runs; one in-memory byte (`jne`→`ja`) found by a unique instruction pattern lets INTEGRATED/OTHER devices reach the vendor's *own* AMD/NVIDIA checks (which pass them), while VIRTUAL/CPU stay refused; behavior-neutral on machines that already pass | ✅ live-verified on 2.1.0-10 (v1.0.0, 2026-11-19 NVIDIA self-test; the relaxed AMD branch field-verified on 2.0.0-45 on a Radeon 780M); on 2.1.0-14 the pattern resolved at the predicted `Sn3DSpeckleNew.dll` RVA 0x1AB6B5 (2026-11-27). The first iGPU field machine still saw the stock dialog: manager 1.8.0's sibling whitelist had dropped `gpu_gate`, so the module never reached `scanservice.exe` where `device_detect` runs - fixed in manager 2.0.0 (one fresh manager run repairs a 1.8.0 install) |
 | [selective_mesh](modules/selective_mesh/README.md) | pick which scans feed the **common mesh**: hide a scan's **eye icon** in the project list and the next merge is built without it - one in-memory detour on the single exported question `HandlePrjFile::isGenerateCloud` (only Sn3DMultiProjects.dll imports it), answered through the vendor's own "no cloud" branch, so stored data, display and per-scan export stay stock. The eye state crosses into the processes that build the mesh as `[uuid] included = 0` in `selective-mesh.ini`, and it lives exactly as long as the run: the hub clears those sections when it starts, because the vendor shows every scan again when a project is re-opened (1.8.0 - the hand-editable `[folder]` sections, the `.map.txt` roster and the manager's roster window were retired with it, the eye is the only interface). Since 1.7.0 a merge this module would leave with **no** scan runs as if all eyes were open (the vendor's post-process never finishes on empty input), reading that merge's own scan list straight out of the caller's registers - trusted only when the list it points at contains the scan being asked about, no Qt call, `tools/merge_list_lab.c` proves the container layout against the shipped Qt. The viewport half (re-asserting a hidden eye after the Mesh Model environment switch) is **off by default**: it calls the vendor's show/hide slot and can hang the hub (1.6.1) | ✅ live-verified on 2.1.0-10 (mesh exclusion + eye binding across processes 1.4.7/2026-11-24; 1.6.2 eye-click fix re-confirmed 2026-11-26; the all-hidden guard live-verified 2026-11-26: every eye hidden -> the merge finishes with all scans instead of stalling at 80 %); 1.8.0 (eye-only interface, session-scoped state) live-verified on 2.1.0-14 (2026-11-27): two of three eyes hidden -> both `-> SKIP`, vendor `meshFinished`, and the all-hidden guard read the merge list with `self at #1, 0 unreadable` on the recompiled `Sn3DMultiProjects.dll`, so the item layout holds; joined as `merge_select` with manager 1.5.0, renamed Selective Mesh in 1.6.0 |
 
 All modules except selective_mesh (and gpu_gate) were re-verified live against the
@@ -90,9 +90,10 @@ host and all modules are embedded as resources):
   interface: every page is owner-drawn (GDI+ shapes, ClearType text),
   animated, no framework dependencies. Three pages: *Interface*
   (status tiles, the module cards, a live activity feed), *Scanner*
-  (reserved for the scanner-hub dashboard, roadmap item 9) and
-  *Settings* (application folder, *Manager behavior* - activity
-  journal and UI zoom -, About, *Restore stock*). Pick the
+  (since 2.0.0 a **live dashboard** - see below) and *Settings*
+  (application folder, *Manager behavior* - activity
+  journal and UI zoom -, About with the project page, *Diagnostics*,
+  *Restore stock*). Pick the
   application folder, flip the switch on a module card - ON installs
   and enables it, OFF removes it.
   The window scales itself to the screen (system DPI and physical panel
@@ -112,9 +113,36 @@ host and all modules are embedded as resources):
   the module's ini;
   switch states are read back from disk, so the window always shows what
   is actually installed. *Restore stock* removes everything.
+* **Scanner dashboard** (since 2.0.0): the Scanner page shows the scanner
+  live - a KPI row (link quality with transport and ping, SoC temperature,
+  battery) above six cards: *Thermal map* (SoC, girder and the snr sensors),
+  *Cooling* (fan rpm / duty / mode), *Battery* (SQ52205 gauge: charge,
+  voltage, current), *Network* (Wi-Fi AP state, channel with local-whitelist
+  check, link quality), *Device* (firmware, uptime, userdata, vendor pid)
+  and *Activity* (a session journal of link and state transitions). One
+  read-only ssh round trip per poll feeds everything: USB NCM
+  (`192.168.40.3`) is tried first, then the access point
+  (`192.168.42.3`), and the last good transport is tried first after that;
+  polling runs only while the page is visible and backs off after failures.
+  **Nothing is ever written to the scanner** - the fan and Wi-Fi control
+  modules come separately, so their buttons render disabled until they
+  arrive. Every displayed value has a provenance record in
+  [scanner-data-surface-2026-11-28.md](docs/research/scanner-data-surface-2026-11-28.md);
+  the layout follows the approved mockup kept at
+  [`scanner_ui_mockup.html`](scanner_ui_mockup.html).
 * **Manager preferences**: zoom and journal switches persist in
   `%APPDATA%\ExStar\exstar_modmanager.ini`; the activity journal itself
   is `%APPDATA%\ExStar\journal.log` (UTF-8).
+* **Diagnostics** (Settings page, off by default): one switch turns
+  the mod log on and off - it writes `[host] log` in `modules.ini` and
+  `verbose` in every installed module's ini, so nobody has to edit a
+  file by hand, and it applies at the next EXStar Hub start. *Save
+  report* writes one text file to the Desktop - versions, Windows
+  build, machine name, the application folder, `modules.ini`, every
+  installed module's ini, the tail of `mod.log` and of the manager
+  journal - and selects it in Explorer. That file is what a bug report
+  should carry; it holds no scan data, project names or account
+  details.
 * **CLI**:
 
 ```text
@@ -142,6 +170,9 @@ module files: they talk to the scanner over its Wi-Fi link
 * **MAJOR** (first digit) - bumped only on the project owner's explicit
   decision. The line is `0.x` until the first proven release; the first
   proven release is `1.x`. The owner alone decides when to move 1 → 2 → 3.
+  (Moved 1 → 2 with manager 2.0.0, 2026-11-28, marking the scanner live
+  dashboard; the same build existed only as unpublished internal 1.8.1
+  and 1.9.0.)
 * **MINOR** (second digit) - a new feature: a new module, a new user-facing
   capability of the manager, or a new capability of an existing module.
 * **PATCH** (third digit) - fixes and behavior adjustments only.
@@ -188,7 +219,11 @@ Reverse-engineering protocols behind the features
 * [update-2.1.0-10-migration.md](docs/research/update-2.1.0-10-migration.md)
   — offline-validation + byte-parity methodology for vendor updates, and
   the 2.1.0-10 migration record (zero code changes, one deploy-hygiene
-  lesson).
+  lesson);
+* [scanner-data-surface-2026-11-28.md](docs/research/scanner-data-surface-2026-11-28.md)
+  — the scanner's read-only telemetry surface behind the manager's live
+  dashboard (kernel nodes, vendor log keys, wifi_control state, thermal
+  trips) and its full live verification.
 
 What is shipped and what is planned next (the borrowed-capabilities port
 batch): [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -259,6 +294,7 @@ touched.
 ```ini
 [host]
 log = 0              ; 1 -> %LOCALAPPDATA%\ExStarHubMods\mod.log
+                     ; the Settings > Diagnostics switch writes this key
 
 ; Multi-process injection is not a second switch: the Mod Manager
 ; recomputes [host] sibling_all / sibling_modules from the module
@@ -275,6 +311,13 @@ enabled = 1
 
 `<app dir>\modules\<id>.ini` - per-module options (see module READMEs).
 All changes apply at application start.
+
+`verbose = 0` in a module's ini is the second tier of the same
+diagnostics: with `[host] log = 1` it adds per-call detail (pattern
+hits, per-scan decisions). The Settings > Diagnostics switch writes
+both levels at once; the files can still be edited by hand, and the
+manager changes only the value - comments, indentation and the
+alignment of the `=` signs stay as they were.
 
 ## Compatibility
 

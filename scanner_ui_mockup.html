@@ -1,0 +1,716 @@
+<!DOCTYPE html>
+<!--
+  ExStarModManager — Scanner tab (PAGE_SC) dashboard, design mockup.
+  Date: 2026-11-28.  Status: for approval, NOT app code.
+
+  Design contract (all values mirror src/manager.c at zoom 1.0x):
+    palette   C_BG #1b1b1b · C_SIDE #171717 · C_SIDELN #242424 · C_CARD #262626
+              C_CARDLN #3d3d3d · C_HILN #4c4c4c · text #f5f5f5/#9b9b9b/#6e6e6e
+              chip #242424 · pill #232323 · journal #151515/#2a2a2a/#c9c9c9/#5f5f5f
+              accent #4cc2ff · gradient #4cc2ff->#7d8bff->#a855f7
+              OK #7ad571 · WARN #f2c55e · ERR #ff7a7a
+    geometry  sidebar 216 · header 78 · KPI row top 26 / height 96 / gap 12
+              page pad 30 · card gap 12 · radius 14 (cards/KPI) / 8 chips / 9 pills
+              journal band: left 216+30, height 82, bottom 14 (FOOT2_H=104)
+    fonts     Segoe UI (11/12/13/14/23/26 px, semibold labels +2px tracking)
+              Consolas 11 for the journal
+    idioms    letter-spaced caps seclab + fading hairline · KPI shimmer sweep
+              LED dot with halo · dashed empty state (kept in app, this mockup
+              shows the CONNECTED state) · gradient stripe on active cards
+              ON/OFF caps · preset pills · 4px rails with gradient fill
+
+  Data mapping (live build):
+    KPI1 SCANNER·LINK   <- WIFIQUALITY, transport+IP (readDeviceConnectStatusByNet)
+    KPI2 THERMAL·CORE   <- ZCPUTEMP (+ ZGIRDERTEMP, ZSENSOR*TEMP in subline)
+    KPI3 POWER (shimmer)<- battery pct (hub deviceExtraInfo) + ZBATTERYVTG/CUR
+    card Thermal map    <- ZCPUTEMP ZGIRDERTEMP ZSENSOR0/1MONOTEMP ZSENSORCOLORTEMP
+    card Cooling        <- /dev/hwmon fan1_input pwm1 (SSH) + FANBLOCKED, RWFanSpeed
+    card Battery        <- ZBATTERYVTG/CUR/STATUS, ZCHGSTATUS, BATTERYGAUGESTATUS
+    card Network·AP     <- WIFICHANNEL, WIFIQUALITY, SEGIP1..4, RWAPControl, APReboot
+    card Device         <- programVersion, uptime, df eMMC, WORKMODE, ZUSBTYPE/
+                            ZTYPECPOLAR, readKeyStatus, DDR/MIPI/FrameIDErrorCount
+    card Expert         <- optics/camera RW keys (locked while vendor session)
+  All numbers below are simulated (random walk, 1 Hz). No scanner required.
+-->
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>ExStarModManager — Scanner dashboard (design mockup)</title>
+<style>
+:root{
+  --bg:#1b1b1b; --side:#171717; --sideln:#242424;
+  --card:#262626; --ln:#3d3d3d; --hiln:#4c4c4c;
+  --t1:#f5f5f5; --t2:#9b9b9b; --t3:#6e6e6e;
+  --chip:#242424; --chipln:#2e2e2e; --pill:#232323; --field:#212121;
+  --log:#151515; --logln:#2a2a2a; --logtx:#c9c9c9; --logts:#5f5f5f;
+  --acc:#4cc2ff; --g1:#4cc2ff; --g2:#7d8bff; --g3:#a855f7;
+  --ok:#7ad571; --warn:#f2c55e; --err:#ff7a7a;
+  --grad:linear-gradient(90deg,var(--g1),var(--g2),var(--g3));
+  --gradv:linear-gradient(180deg,var(--g1),var(--g2),var(--g3));
+  --sb:216px; --head:78px;
+}
+*{box-sizing:border-box; margin:0; padding:0}
+html,body{height:100%}
+body{
+  background:var(--bg); color:var(--t1);
+  font:400 12px/1.45 "Segoe UI","Segoe UI Variable Text",sans-serif;
+  overflow:hidden; min-width:980px;
+  -webkit-font-smoothing:antialiased; text-rendering:optimizeLegibility;
+}
+::selection{background:rgba(76,194,255,.35)}
+::-webkit-scrollbar{width:8px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:#3d3d3d; border-radius:4px}
+::-webkit-scrollbar-thumb:hover{background:#4c4c4c}
+
+/* ---------- sidebar ---------- */
+aside{
+  position:fixed; inset:0 auto 0 0; width:var(--sb);
+  background:var(--side); border-right:1px solid var(--sideln);
+  padding:19px 0 0;
+}
+.wm{padding:0 8px 0 22px; font-size:14px; font-weight:600; letter-spacing:.1px}
+.wm i{font-style:normal; color:var(--acc)}
+.wm-sub{
+  padding:2px 8px 0 22px; font-size:10px; color:#797979; letter-spacing:1px;
+}
+nav{margin-top:calc(var(--head) - 19px - 37px)}
+.navrow{
+  position:relative; height:38px; margin:0 8px 4px 0; border-radius:9px;
+  display:flex; align-items:center; padding:0 54px 0 16px;
+  font-size:13px; color:var(--t3); cursor:pointer; transition:background .14s,color .14s;
+}
+.navrow:hover{background:#1f1f1f}
+.navrow .cnt{
+  position:absolute; right:14px; top:50%; transform:translateY(-50%);
+  font-size:11px; font-weight:600; color:#575757; letter-spacing:.4px;
+}
+.navrow.sel{background:#232323; color:var(--t1); font-weight:600}
+.navrow.sel .cnt{color:var(--acc)}
+.navrow.sel::before{
+  content:""; position:absolute; left:-8px; top:9px; width:3px; height:20px;
+  border-radius:2px; background:var(--gradv);
+}
+
+/* ---------- header ---------- */
+header{
+  position:fixed; inset:0 0 auto var(--sb); height:var(--head);
+  border-bottom:1px solid #2a2a2a00; z-index:5;
+}
+header .hair{position:absolute; left:0; right:0; bottom:0; height:1px; background:#2b2b2b}
+.h1{
+  position:absolute; left:30px; top:13px; font-size:26px; font-weight:600; line-height:33px;
+}
+.h1 i{font-style:normal; color:var(--acc)}
+.hsub{position:absolute; left:31px; top:46px; font-size:12px; color:var(--t3); letter-spacing:1px}
+.chips{position:absolute; right:44px; top:24px; display:flex; gap:8px}
+.chip{
+  height:27px; display:flex; align-items:center; gap:8px; padding:0 12px;
+  background:var(--chip); border:1px solid var(--chipln); border-radius:8px;
+  font-size:11px; font-weight:600; color:var(--t2); white-space:nowrap;
+}
+.chip.led{padding-left:11px; gap:6px}
+.dot{width:7px; height:7px; border-radius:50%; background:var(--ok)}
+.halo{box-shadow:0 0 6px 2px color-mix(in srgb, var(--ok) 55%, transparent)}
+.blink{animation:blink 1.6s steps(1) infinite}
+@keyframes blink{0%,55%{opacity:1}56%,100%{opacity:.28}}
+
+/* ---------- page ---------- */
+main{
+  position:fixed; left:var(--sb); right:0; top:var(--head); bottom:0;
+  overflow-y:auto; overflow-x:hidden;
+}
+.pad{padding:26px 30px 122px}
+
+/* KPI */
+.kpis{display:grid; grid-template-columns:repeat(3,1fr); gap:12px; height:96px}
+.kpi{
+  position:relative; background:var(--card); border:1px solid var(--ln);
+  border-radius:14px; box-shadow:0 2px 10px rgba(0,0,0,.35); overflow:hidden;
+  transition:border-color .14s, box-shadow .14s; padding:14px 18px 13px;
+}
+.kpi:hover{border-color:var(--hiln); box-shadow:0 8px 26px rgba(0,0,0,.55)}
+.klab{font-size:11px; font-weight:600; letter-spacing:2px; color:var(--t3)}
+.kval{font-size:23px; font-weight:600; line-height:30px; margin-top:2px}
+.kval small{font-size:15px; font-weight:400; color:var(--t3)}
+.ksub{
+  position:absolute; left:18px; right:14px; bottom:13px;
+  font-size:12px; color:var(--t2); display:flex; align-items:center; gap:7px;
+  white-space:nowrap; overflow:hidden;
+}
+.kbar{
+  position:absolute; left:18px; right:18px; bottom:15px; height:4px;
+  background:#333; border-radius:2px; overflow:hidden;
+}
+.kbar i{display:block; height:100%; width:0; background:var(--grad); border-radius:2px;
+  transition:width .6s cubic-bezier(.25,.8,.35,1)}
+.shimmer::after{
+  content:""; position:absolute; inset:0; pointer-events:none;
+  background:linear-gradient(105deg,transparent 30%,rgba(255,255,255,.055) 48%,transparent 66%);
+  background-size:260% 100%; animation:sh 1.8s linear infinite;
+}
+@keyframes sh{from{background-position:130% 0}to{background-position:-130% 0}}
+
+/* seclabel */
+.seclab{display:flex; align-items:center; gap:12px; margin:22px 0 26px}
+.seclab b{font-size:11px; font-weight:600; letter-spacing:2px; color:var(--t3)}
+.seclab i{
+  flex:1; height:1px;
+  background:linear-gradient(90deg,#3c3c3c,rgba(60,60,60,0));
+}
+
+/* cards */
+.grid{display:grid; grid-template-columns:1fr 1fr; gap:12px}
+.card{
+  position:relative; background:var(--card); border:1px solid var(--ln);
+  border-radius:14px; box-shadow:0 2px 10px rgba(0,0,0,.35);
+  padding:17px 20px 15px; transition:border-color .14s, box-shadow .14s;
+}
+.card:hover{border-color:var(--hiln); box-shadow:0 8px 26px rgba(0,0,0,.55)}
+.card .stripe{
+  position:absolute; left:0; top:14px; bottom:14px; width:3px; border-radius:2px;
+  background:var(--gradv); opacity:0; transition:opacity .2s;
+}
+.card.on .stripe{opacity:1}
+.chead{display:flex; align-items:center; gap:8px}
+.ctitle{font-size:14px; font-weight:600}
+.vchip{
+  font-size:11px; color:var(--t3); background:#2c2c2c; border-radius:6px;
+  padding:2px 7px; line-height:15px; letter-spacing:.3px;
+}
+.chead .spacer{flex:1}
+.state{font-size:11px; font-weight:600; letter-spacing:1px; color:var(--t3)}
+.card.on .state{color:var(--acc)}
+.cdesc{margin-top:3px; font-size:12px; color:var(--t2)}
+
+/* switch */
+.sw{
+  width:36px; height:20px; border-radius:10px; background:#3a3a3a; cursor:pointer;
+  position:relative; transition:background .18s; flex:none; margin-left:12px;
+}
+.sw i{
+  position:absolute; left:2px; top:2px; width:16px; height:16px; border-radius:50%;
+  background:#9d9d9d; transition:transform .18s cubic-bezier(.3,.7,.4,1), background .18s;
+}
+.sw.on{background:linear-gradient(90deg,#3fa9e0,#6a78e8)}
+.sw.on i{transform:translateX(16px); background:#fff}
+
+/* pills */
+.pills{display:flex; gap:6px; flex-wrap:wrap}
+.pill{
+  font-size:11px; font-weight:600; letter-spacing:.6px; color:var(--t2);
+  background:var(--pill); border:1px solid #2f2f2f; border-radius:9px;
+  padding:3px 11px; cursor:pointer; user-select:none; transition:all .14s;
+}
+.pill:hover{border-color:var(--hiln); color:var(--t1)}
+.pill.sel{background:rgba(76,194,255,.12); border-color:var(--acc); color:#ebf6ff}
+.pill.dis{opacity:.4; pointer-events:none}
+
+/* buttons */
+.btn{
+  font:600 11px "Segoe UI"; color:var(--t2); background:var(--chip);
+  border:1px solid var(--chipln); border-radius:8px; padding:5px 12px; cursor:pointer;
+  transition:all .14s;
+}
+.btn:hover:not(:disabled){border-color:var(--hiln); color:var(--t1)}
+.btn:active:not(:disabled){transform:translateY(1px)}
+.btn:disabled{opacity:.4; cursor:default}
+
+/* sliders */
+.srow{display:flex; align-items:center; gap:12px; margin-top:11px}
+.srow .cap{
+  width:58px; flex:none; text-align:right; font-size:11px; font-weight:600;
+  letter-spacing:1px; color:var(--t3);
+}
+.srow .val{
+  width:52px; flex:none; font-size:12px; color:var(--t1);
+  font-variant-numeric:tabular-nums;
+}
+.rail{position:relative; flex:1; height:14px; display:flex; align-items:center}
+input[type=range]{
+  -webkit-appearance:none; appearance:none; width:100%; height:4px; border-radius:2px;
+  background:#333; background-image:var(--grad); background-size:var(--w,0%) 100%;
+  background-repeat:no-repeat; outline:none; cursor:pointer;
+}
+input[type=range]::-webkit-slider-thumb{
+  -webkit-appearance:none; width:12px; height:12px; border-radius:50%;
+  background:#f5f5f5; box-shadow:0 1px 4px rgba(0,0,0,.6);
+}
+input[type=range]:disabled{opacity:.4; cursor:default}
+.srow.dim .cap,.srow.dim .val{opacity:.45}
+
+/* telemetry rows */
+.trow{display:flex; align-items:center; gap:12px; margin-top:10px}
+.trow .nm{width:112px; flex:none; font-size:12px; color:var(--t2)}
+.trow .bar{flex:1; height:4px; background:#333; border-radius:2px; overflow:hidden}
+.trow .bar i{
+  display:block; height:100%; background:var(--grad); border-radius:2px;
+  transition:width .5s;
+}
+.trow .v{
+  width:66px; flex:none; text-align:right; font-size:13px; color:var(--t1);
+  font-variant-numeric:tabular-nums;
+}
+.trow .v small{font-size:11px; color:var(--t3)}
+
+/* misc rows */
+.rows{margin-top:10px}
+.kv{display:flex; align-items:baseline; gap:10px; margin-top:7px; font-size:12px}
+.kv b{width:104px; flex:none; font-weight:400; color:var(--t3)}
+.kv span{color:var(--t1); font-variant-numeric:tabular-nums}
+.kv .mono{font-family:Consolas,"Cascadia Mono",monospace; font-size:12px}
+.ledrow{display:flex; align-items:center; gap:7px; margin-top:11px; font-size:12px; color:var(--t2)}
+.micro{margin-top:12px; font-size:11px; color:var(--t3)}
+.hr{height:1px; background:#33333366; margin:13px 0 0}
+.grid2{display:grid; grid-template-columns:1fr 1fr; column-gap:18px}
+.frow{display:flex; align-items:center; gap:6px; margin-top:10px; font-size:11px; color:var(--t2)}
+.fdot{width:6px; height:6px; border-radius:50%}
+
+/* alert */
+.alert{
+  display:none; align-items:center; gap:8px; margin-top:12px;
+  border:1px solid rgba(255,122,122,.4); background:rgba(255,122,122,.07);
+  border-radius:9px; padding:7px 11px; font-size:12px; color:#ffb4b4;
+}
+.alert.show{display:flex}
+.alert .dot{background:var(--err); animation:pulse 1s ease-in-out infinite}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(255,122,122,.5)}50%{box-shadow:0 0 0 5px rgba(255,122,122,0)}}
+
+/* battery big trio */
+.batt{display:flex; align-items:flex-end; gap:22px; margin-top:12px}
+.bv{font-size:23px; font-weight:600; font-variant-numeric:tabular-nums}
+.bv small{font-size:15px; font-weight:400; color:var(--t3)}
+.bu{font-size:11px; color:var(--t3); margin-top:1px}
+
+/* journal */
+.journal{
+  position:fixed; left:calc(var(--sb) + 30px); right:30px; bottom:14px; height:82px;
+  background:var(--log); border:1px solid var(--logln); border-radius:10px;
+  padding:8px 12px; overflow-y:auto; font-family:Consolas,"Cascadia Mono",monospace;
+  font-size:11px; line-height:15px; color:var(--logtx); z-index:6;
+}
+.journal .ts{color:var(--logts); margin-right:8px}
+.journal .ok{color:var(--ok)} .journal .warn{color:var(--warn)}
+.journal .err{color:var(--err)} .journal .acc{color:var(--acc)}
+.tag{
+  font-size:10px; font-weight:600; letter-spacing:.8px; color:#8a8a8a;
+  border:1px solid #3a3a3a; border-radius:5px; padding:1px 6px; line-height:14px;
+}
+</style>
+</head>
+<body>
+
+<aside>
+  <div class="wm">EXStar <i>Hub</i></div>
+  <div class="wm-sub">MOD MANAGER</div>
+  <nav>
+    <div class="navrow">Interface <span class="cnt">4/8</span></div>
+    <div class="navrow sel">Scanner <span class="cnt" id="navCnt">live</span></div>
+    <div class="navrow">Settings</div>
+  </nav>
+</aside>
+
+<header>
+  <div class="h1">EXStar <i>Hub</i></div>
+  <div class="hsub">MOD MANAGER</div>
+  <div class="chips">
+    <div class="chip led"><span class="dot halo" id="chVerDot"></span><span id="chVer">app 2.1.0-10</span></div>
+    <div class="chip">4 / 8 active</div>
+    <div class="chip led"><span class="dot blink" id="chState" style="background:var(--acc)"></span><span id="chStateTx">Polling 1 s</span></div>
+  </div>
+  <div class="hair"></div>
+</header>
+
+<main>
+<div class="pad">
+
+  <!-- KPI -->
+  <div class="kpis">
+    <div class="kpi">
+      <div class="klab">SCANNER · LINK</div>
+      <div class="kval" id="linkVal">88<small> %</small></div>
+      <div class="ksub"><span class="dot halo" id="linkDot"></span><span id="linkSub">USB NCM · 192.168.40.3 · TX2 fw 1.71</span></div>
+      <div class="kbar"><i id="linkBar"></i></div>
+    </div>
+    <div class="kpi">
+      <div class="klab">THERMAL · CORE</div>
+      <div class="kval" id="tmpVal">36.0<small> °C</small></div>
+      <div class="ksub"><span class="dot halo" id="tmpDot"></span><span id="tmpSub">girder 31.0 °C · snr max 38.0 °C</span></div>
+    </div>
+    <div class="kpi shimmer">
+      <div class="klab">POWER</div>
+      <div class="kval" id="batVal">89<small> %</small></div>
+      <div class="ksub" id="batSub">4.092 V · −1.24 A · discharging</div>
+    </div>
+  </div>
+
+  <div class="seclab"><b>DEVICE TELEMETRY</b><i></i></div>
+
+  <div class="grid">
+
+    <!-- ============ THERMAL ============ -->
+    <div class="card" id="cThermal">
+      <div class="stripe"></div>
+      <div class="chead">
+        <span class="ctitle">Thermal map</span><span class="vchip">vendor rw</span>
+        <span class="spacer"></span>
+      </div>
+      <div class="cdesc">SoC, projector girder and the structured-light sensors — vendor dev-stat, scale 20…80 °C (snr2 is off on this unit).</div>
+      <div id="thermRows"></div>
+      <div class="ledrow"><span class="dot" style="background:var(--ok)"></span><span id="thrmNote">all sensors nominal · trips not reached</span></div>
+    </div>
+
+    <!-- ============ FAN ============ -->
+    <div class="card on" id="cFan">
+      <div class="stripe"></div>
+      <div class="chead">
+        <span class="ctitle">Cooling</span><span class="vchip">ssh · rw</span>
+        <span class="spacer"></span>
+        <span class="state">ON</span>
+        <div class="sw on" id="fanSw"><i></i></div>
+      </div>
+      <div class="cdesc">Vendor cooling loop (kernel thermal + app_tx2) · RAM override · rollback = reboot.</div>
+      <div class="batt" style="margin-bottom:2px">
+        <div><div class="bv" id="rpmVal">5 715</div><div class="bu">RPM · fan1_input</div></div>
+        <div><div class="bv" id="dutyVal">40<small> %</small></div><div class="bu">duty · pwm1 (102/255)</div></div>
+        <div><div class="bv" id="fanModeTxt" style="font-size:15px;padding-bottom:4px">auto (PID)</div><div class="bu">mode</div></div>
+      </div>
+      <div class="pills" id="fanPills">
+        <span class="pill sel" data-m="auto">AUTO</span>
+        <span class="pill" data-m="fixed">FIXED</span>
+        <span class="pill" data-m="off">OFF</span>
+      </div>
+      <div class="srow" id="rowDuty"><span class="cap">DUTY</span><span class="rail"><input type="range" id="dutySl" min="10" max="100" value="40" disabled></span><span class="val" id="dutyOut">40 %</span></div>
+      <div class="srow" id="rowStart"><span class="cap">START</span><span class="rail"><input type="range" id="startSl" min="35" max="60" value="44"></span><span class="val" id="startOut">44 °C</span></div>
+      <div class="srow" id="rowFull"><span class="cap">FULL</span><span class="rail"><input type="range" id="fullSl" min="55" max="80" value="47"></span><span class="val" id="fullOut">47 °C</span></div>
+      <div class="alert" id="fanAlert"><span class="dot"></span><span><b>FANBLOCKED</b> — stall reported by the device, control suspended</span></div>
+    </div>
+
+    <!-- ============ BATTERY ============ -->
+    <div class="card" id="cBatt">
+      <div class="stripe"></div>
+      <div class="chead">
+        <span class="ctitle">Battery</span><span class="vchip">vendor rw</span>
+        <span class="spacer"></span>
+      </div>
+      <div class="cdesc">SQ52205 gauge + bq25703 charger · ZBATTERYVTG / ZBATTERYCUR / ZCHGSTATUS (single-cell).</div>
+      <div class="batt">
+        <div><div class="bv" id="bPct">89<small> %</small></div><div class="bu">charge</div></div>
+        <div><div class="bv" id="bV">4.092<small> V</small></div><div class="bu">voltage</div></div>
+        <div><div class="bv" id="bA">−1.24<small> A</small></div><div class="bu">current</div></div>
+      </div>
+      <div class="trow" style="margin-top:13px"><span class="bar" style="flex:1"><i id="bBar" style="width:89%"></i></span></div>
+      <div class="ledrow"><span class="dot halo" id="bDot" style="background:var(--ok)"></span><span id="bStat">discharging · gauge OK · ZCHGSTATUS = not charging</span></div>
+      <div class="micro">vendor blocks scan start below 15 % (dialog) · health data comes with long logs</div>
+    </div>
+
+    <!-- ============ NETWORK ============ -->
+    <div class="card on" id="cNet">
+      <div class="stripe"></div>
+      <div class="chead">
+        <span class="ctitle">Network · AP</span><span class="vchip">ssh</span>
+        <span class="spacer"></span>
+        <span class="state">ON</span>
+        <div class="sw on" id="apSw"><i></i></div>
+      </div>
+      <div class="cdesc">Access point health and whitelisted channel control · factory rows are backed up.</div>
+      <div class="rows">
+        <div class="kv"><b>mode</b><span id="nMode">AP (scanner own net)</span></div>
+        <div class="kv"><b>channel</b><span id="nCh">40 (5.20 GHz · 80 MHz)</span><span class="tag" id="nChTag" style="border-color:#7ad57155;color:#7ad571">inside local whitelist</span></div>
+        <div class="kv"><b>quality</b><span style="flex:1;display:flex;align-items:center;gap:10px"><span class="bar" style="flex:1;height:4px;background:#333;border-radius:2px;overflow:hidden"><i id="nQBar" style="display:block;height:100%;width:88%;background:var(--grad);border-radius:2px"></i></span><span id="nQ" style="font-variant-numeric:tabular-nums">88 %</span></span></div>
+        <div class="kv"><b>ip · ap</b><span class="mono">192.168.42.3</span></div>
+        <div class="kv"><b>ip · usb</b><span class="mono">192.168.40.3 (NCM)</span></div>
+        <div class="kv"><b>ip · sta</b><span class="mono" id="nSta" style="color:var(--t3)">not configured</span></div>
+      </div>
+      <div style="display:flex;gap:8px;margin-top:13px">
+        <button class="btn" id="btnRestart">AP restart</button>
+        <button class="btn" id="btnChan">Channels 36–48</button>
+      </div>
+      <div class="micro">SelectWIFIChannel only · hostapd chanlist 36,40,44,48 · SSID/psk never shown</div>
+    </div>
+
+    <!-- ============ DEVICE ============ -->
+    <div class="card" id="cDev">
+      <div class="stripe"></div>
+      <div class="chead">
+        <span class="ctitle">Device</span><span class="vchip">vendor rw · ssh</span>
+        <span class="spacer"></span>
+      </div>
+      <div class="cdesc">TX2 · RK3568 · Linux 5.10.198-Shining3d-TX2 · serial hidden by policy.</div>
+      <div class="grid2 rows">
+        <div class="kv"><b>firmware</b><span>TX2 1.71 <span style="color:var(--t3)">(K0001 · built 2026-11-02)</span></span></div>
+        <div class="kv"><b>app on PC</b><span>EXStar Hub 2.1.0-10</span></div>
+        <div class="kv"><b>uptime</b><span id="dUp">3 h 12 m</span></div>
+        <div class="kv"><b>work mode</b><span id="dWm">IDLE · WI-FI+USB</span></div>
+        <div class="kv"><b>usb-c</b><span id="dUsb">device · polar 0 · rt1715</span></div>
+        <div class="kv"><b>buttons</b><span id="dBtn" style="color:var(--t3)">idle</span></div>
+      </div>
+      <div class="trow"><span class="nm">userdata free</span><span class="bar"><i id="dDisk" style="width:94%"></i></span><span class="v" id="dDiskV">25.4<small> /27 G</small></span></div>
+      <div class="frow">
+        <span class="fdot" style="background:var(--ok)"></span>DDR
+        <span class="fdot" style="background:var(--ok); margin-left:14px"></span>MIPI <span style="color:var(--t3)">(0 err)</span>
+        <span class="fdot" style="background:var(--ok); margin-left:14px"></span>FRAMES <span style="color:var(--t3)" id="dFe">(0 dropped)</span>
+      </div>
+    </div>
+
+    <!-- ============ EXPERT ============ -->
+    <div class="card" id="cExp" style="grid-column:1 / -1">
+      <div class="stripe"></div>
+      <div class="chead">
+        <span class="ctitle">Optics &amp; camera · expert</span><span class="vchip">vendor rw · idle only</span>
+        <span class="spacer"></span>
+        <span class="state" id="expState">OFF</span>
+        <div class="sw" id="expSw"><i></i></div>
+      </div>
+      <div class="cdesc">Service keys (laser / IR / strobe / ROI) are permanently off-limits. Camera tuning keys
+        unlock only when the device is idle and no vendor session is attached.</div>
+      <div class="pills" style="margin-top:12px" id="expPills">
+        <span class="pill dis">LASER LUM</span><span class="pill dis">IR WORKMODE</span>
+        <span class="pill dis">STROBE</span><span class="pill dis">ROI CAM</span>
+        <span class="pill dis">EXPOSURE</span><span class="pill dis">GAIN</span>
+        <span class="pill dis">QP VALUE</span><span class="pill dis">TRIGGER RATIO</span>
+      </div>
+      <div class="micro" id="expNote">locked · vendor session active (writes blocked by policy tier D / C)</div>
+    </div>
+
+  </div>
+</div>
+</main>
+
+<div class="journal" id="journal"></div>
+
+<script>
+/* ---------------- simulated scanner ---------------- */
+"use strict";
+const $ = id => document.getElementById(id);
+const clamp = (v,a,b) => v<a?a:(v>b?b:v);
+const rnd = (a,b) => a + Math.random()*(b-a);
+const nf = n => n.toLocaleString("en-US").replace(/,/g," ");
+
+const S = {
+  link:88, transport:"usb",
+  t:{soc:36.0, girder:31.0, m1:36.0, m2:38.0, col:0},
+  trip:{soc:36.0, girder:31.0, m1:36.0, m2:38.0, col:0},
+  fan:{ctl:true, mode:"auto", duty:40, rpm:5715, start:44, full:47, blocked:false},
+  bat:{pct:89, v:4.092, a:-1.24, gauge:true},
+  net:{ap:true, ch:40, q:88, restarting:false},
+  dev:{up:192*60, fe:0},
+  exp:false
+};
+const NAMES = [["soc","SoC RK3568"],["girder","girder"],["m1","snr0 · mono"],["m2","snr1 · mono"]];
+
+/* thermal rows */
+(()=>{
+  const box = $("thermRows");
+  NAMES.forEach(([k,nm])=>{
+    const r=document.createElement("div"); r.className="trow";
+    r.innerHTML = `<span class="nm">${nm}</span><span class="bar"><i id="tb_${k}"></i></span><span class="v" id="tv_${k}">--</span>`;
+    box.appendChild(r);
+  });
+})();
+
+/* journal */
+function J(msg, cls){
+  const j=$("journal");
+  const d=new Date();
+  const ts=[d.getHours(),d.getMinutes(),d.getSeconds()].map(x=>String(x).padStart(2,"0")).join(":");
+  const line=document.createElement("div");
+  line.innerHTML=`<span class="ts">${ts}</span>`+(cls?`<span class="${cls}">${msg}</span>`:msg);
+  j.appendChild(line);
+  while(j.children.length>60) j.removeChild(j.firstChild);
+  j.scrollTop=j.scrollHeight;
+}
+J("scanner found over USB NCM — VID_2207:PID_2001 · 192.168.40.3","acc");
+J("ssh read-only channel up · app_tx2 sha256 6ff8c9e5… (gate match)");
+J("telemetry: vendor dev-stat 60 s + sysfs poll 1 s · AP ch40/80 MHz (chanlist 36–48)");
+J("kernel cooling: power_allocator 905 mW · trips 75/85/115 °C · fan bound cdev0","ok");
+
+/* sliders helper */
+function slFill(el){ el.style.setProperty("--w", ((el.value-el.min)/(el.max-el.min)*100)+"%"); }
+["dutySl","startSl","fullSl"].forEach(id=>{
+  const el=$(id); slFill(el);
+  el.addEventListener("input",()=>slFill(el));
+  el.addEventListener("change",()=>{
+    if(id==="dutySl"){ S.fan.duty=+el.value; J(`RWFanSpeed → ${el.value}% (read-back pending)`,"acc"); }
+    if(id==="startSl"){ S.fan.start=+el.value; if(S.fan.full<=S.fan.start){S.fan.full=S.fan.start+5; $("fullSl").value=S.fan.full; slFill($("fullSl"));} J(`threshold start → ${el.value} °C`,"acc"); }
+    if(id==="fullSl"){ S.fan.full=+el.value; if(S.fan.start>=S.fan.full){S.fan.start=S.fan.full-5; $("startSl").value=S.fan.start; slFill($("startSl"));} J(`threshold full → ${el.value} °C`,"acc"); }
+    out();
+  });
+});
+
+/* fan mode pills */
+$("fanPills").addEventListener("click",e=>{
+  const p=e.target.closest(".pill"); if(!p) return;
+  S.fan.mode=p.dataset.m;
+  [...$("fanPills").children].forEach(x=>x.classList.toggle("sel",x===p));
+  const auto=S.fan.mode==="auto", off=S.fan.mode==="off";
+  $("dutySl").disabled = !(!auto && !off);
+  $("rowDuty").classList.toggle("dim", auto||off);
+  $("rowStart").classList.toggle("dim", !auto);
+  $("rowFull").classList.toggle("dim", !auto);
+  $("fanModeTxt").textContent = off?"off (hold)":(auto?"auto (PID)":"fixed duty");
+  if(off) J("fan mode OFF — duty forced to minimum (vendor floor 10%)","warn");
+  else J(`fan mode → ${p.dataset.m.toUpperCase()}`,"acc");
+});
+
+/* switches */
+function toggleSwitch(sw,cb){
+  sw.addEventListener("click",()=>{
+    sw.classList.toggle("on");
+    cb(sw.classList.contains("on"));
+  });
+}
+toggleSwitch($("fanSw"),on=>{
+  S.fan.ctl=on;
+  $("cFan").classList.toggle("on",on);
+  $("cFan").querySelector(".state").textContent=on?"ON":"OFF";
+  J(on?"fan control attached (RAM, rollback = reboot)":"fan control detached — vendor curve restored", on?"ok":"warn");
+});
+toggleSwitch($("apSw"),on=>{
+  S.net.ap=on;
+  $("cNet").classList.toggle("on",on);
+  $("cNet").querySelector(".state").textContent=on?"ON":"OFF";
+  $("nMode").textContent=on?"AP (scanner own net)":"AP off — USB 192.168.40.3 only";
+  J(on?"RWAPControl → AP on":"RWAPControl → AP off (user warned, confirmed)","warn");
+});
+toggleSwitch($("expSw"),on=>{
+  S.exp=on;
+  $("cExp").classList.toggle("on",on);
+  $("expState").textContent=on?"LOCKED":"OFF";
+  $("expNote").textContent = on
+    ? "unlocked request queued — device is busy: no writes while EXStar Hub session is active"
+    : "locked · vendor session active (writes blocked by policy tier D / C)";
+  J(on?"expert tier C requested — blocked by vendor session (idle-only rule)":"expert mode off","warn");
+});
+
+/* buttons */
+$("btnRestart").addEventListener("click",()=>{
+  if(S.net.restarting) return;
+  S.net.restarting=true; S.net.q=4;
+  $("nCh").textContent="— (AP restarting)";
+  J("APReboot issued — hostapd restart, ~4 s","acc");
+  setTimeout(()=>{
+    S.net.restarting=false; S.net.q=Math.round(rnd(74,86));
+    $("nCh").textContent=chanTxt();
+    J("AP back on channel "+S.net.ch,"ok");
+  },4000);
+});
+$("btnChan").addEventListener("click",()=>{
+  if(S.net.restarting) return;
+  S.net.ch = S.net.ch>=149 ? 36 : 149;
+  $("nCh").textContent=chanTxt();
+  const safe=S.net.ch<100;
+  $("nChTag").textContent = safe?"inside local whitelist (36–48)":"outside local whitelist";
+  $("nChTag").style.color = safe?"#7ad571":"#f2c55e";
+  $("nChTag").style.borderColor = safe?"#7ad57155":"#f2c55e55";
+  J("SelectWIFIChannel → "+S.net.ch+" · factory row untouched","acc");
+});
+function chanTxt(){
+  const f = (S.net.ch>=36&&S.net.ch<=48) ? "5.20 GHz · 80 MHz" : "5.745 GHz";
+  return S.net.ch+" ("+f+")";
+}
+
+/* ---------------- tick loop ---------------- */
+function out(){
+  /* KPI link */
+  $("linkVal").innerHTML = Math.round(S.link)+"<small> %</small>";
+  $("linkBar").style.width = S.link+"%";
+  $("linkDot").style.background = S.link>60?"var(--ok)":(S.link>30?"var(--warn)":"var(--err)");
+  $("linkDot").style.boxShadow = "0 0 6px 2px "+(S.link>60?"rgba(122,213,113,.55)":S.link>30?"rgba(242,197,94,.55)":"rgba(255,122,122,.55)");
+
+  /* KPI thermal */
+  const tmax=Math.max(S.t.soc,S.t.girder,S.t.m1,S.t.m2,S.t.col);
+  $("tmpVal").innerHTML = S.t.soc.toFixed(1)+"<small> °C</small>";
+  const tone = tmax<60?"var(--ok)":(tmax<70?"var(--warn)":"var(--err)");
+  $("tmpDot").style.background=tone;
+  $("tmpDot").style.boxShadow="0 0 6px 2px "+(tmax<60?"rgba(122,213,113,.55)":tmax<70?"rgba(242,197,94,.55)":"rgba(255,122,122,.55)");
+  $("tmpSub").textContent = "girder "+S.t.girder.toFixed(1)+" °C · snr max "+Math.max(S.t.m1,S.t.m2).toFixed(1)+" °C";
+
+  NAMES.forEach(([k])=>{
+    $("tv_"+k).innerHTML = S.t[k].toFixed(1)+"<small> °C</small>";
+    $("tb_"+k).style.width = clamp((S.t[k]-20)/60*100,2,100)+"%";
+  });
+  $("thrmNote").textContent = tmax<60 ? "all sensors nominal · trips not reached"
+    : (tmax<70 ? "WARN band — approaching vendor trip (60 °C)" : "over trip — device thermal-limiting");
+
+  /* fan */
+  $("rpmVal").textContent = nf(Math.round(S.fan.rpm));
+  $("dutyVal").innerHTML = Math.round(S.fan.duty)+"<small> %</small>";
+  $("dutyOut").textContent = Math.round($("dutySl").value)+" %";
+  $("startOut").textContent = $("startSl").value+" °C";
+  $("fullOut").textContent = $("fullSl").value+" °C";
+  $("fanAlert").classList.toggle("show",S.fan.blocked);
+
+  /* battery */
+  $("batVal").innerHTML = Math.round(S.bat.pct)+"<small> %</small>";
+  $("bPct").innerHTML = Math.round(S.bat.pct)+"<small> %</small>";
+  $("bV").innerHTML = S.bat.v.toFixed(2)+"<small> V</small>";
+  $("bA").innerHTML = (S.bat.a<0?"−":Math.abs(S.bat.a)<0.05?"±":"+")+Math.abs(S.bat.a).toFixed(2)+"<small> A</small>";
+  $("bBar").style.width=S.bat.pct+"%";
+  const bt = S.bat.pct>30?"var(--ok)":(S.bat.pct>15?"var(--warn)":"var(--err)");
+  $("bDot").style.background=bt; $("bDot").style.boxShadow="0 0 6px 2px "+(S.bat.pct>30?"rgba(122,213,113,.55)":S.bat.pct>15?"rgba(242,197,94,.55)":"rgba(255,122,122,.55)");
+  $("batSub").textContent = S.bat.v.toFixed(2)+" V · "+(S.bat.a<0?"−":"")+Math.abs(S.bat.a).toFixed(2)+" A · "+(Math.abs(S.bat.a)<0.05?"idle on charger":"discharging");
+  $("bStat").textContent = (Math.abs(S.bat.a)<0.05?"charging":"discharging")+" · gauge OK · ZCHGSTATUS = "+(Math.abs(S.bat.a)<0.05?"cc/cv":"not charging");
+
+  /* net */
+  $("nQ").textContent=Math.round(S.net.q)+" %";
+  $("nQBar").style.width=S.net.q+"%";
+
+  /* device */
+  const h=Math.floor(S.dev.up/3600), m=Math.floor(S.dev.up%3600/60);
+  $("dUp").textContent=h+" h "+m+" m";
+  $("dFe").textContent="("+S.dev.fe+" dropped)";
+}
+
+let blockedTimer=null;
+setInterval(()=>{
+  /* temps random walk, pulled toward mode-dependent baseline */
+  const base = {soc:40.5, girder:38.5, m1:38.0, m2:37.4, col:39.5};
+  for(const k in S.t){
+    S.t[k] = clamp(S.t[k] + rnd(-0.35,0.35) + (base[k]-S.t[k])*0.03, 25, 85);
+    S.trip[k] = Math.max(S.trip[k], S.t[k]);
+  }
+  /* fan physics-ish */
+  const f=S.fan;
+  if(f.blocked){ f.rpm = Math.max(0, f.rpm*0.55); }
+  else if(!f.ctl){ f.rpm = 3000 + S.t.soc*55 + rnd(-40,40); f.duty = clamp(10+(S.t.soc-33)*4,10,100); }
+  else if(f.mode==="off"){ f.rpm = Math.max(0, f.rpm*0.6); f.duty=10; }
+  else if(f.mode==="fixed"){ f.duty=+$("dutySl").value; f.rpm = 2100 + f.duty*90 + rnd(-50,50); }
+  else { /* PID toward start */
+    const err=S.t.soc-f.start;
+    f.duty = clamp(f.duty + err*0.9 + rnd(-0.6,0.6), 12, 100);
+    f.rpm = 2100 + f.duty*90 + rnd(-50,50);
+  }
+  /* battery slow drain (single-cell Li-ion 3.3–4.2 V) */
+  S.bat.pct = clamp(S.bat.pct - rnd(0.002,0.02), 5, 100);
+  S.bat.v = clamp(3.30 + S.bat.pct*0.0090 + rnd(-0.015,0.015), 3.20, 4.25);
+  S.bat.a = -clamp(1.1 + (S.t.soc-38)*0.11 + rnd(-0.12,0.18), 0.2, 4.5);
+  /* link */
+  if(!S.net.restarting){ S.link = clamp(S.link + rnd(-2.2,2.2), 20, 99); S.net.q = clamp(S.net.q + rnd(-2,2), 20, 99); }
+  /* device */
+  S.dev.up++;
+  if(Math.random()<0.012){ S.dev.fe++; }
+  if(Math.random()<0.02){
+    const b=["+ pressed","− pressed","power short-press"][Math.floor(Math.random()*3)];
+    $("dBtn").textContent=b; $("dBtn").style.color="var(--t1)";
+    J("readKeyStatus: "+b);
+    setTimeout(()=>{$("dBtn").textContent="idle"; $("dBtn").style.color="var(--t3)";},1500);
+  }
+  /* rare FANBLOCKED event */
+  if(!f.blocked && Math.random()<0.022){
+    f.blocked=true;
+    J("FANBLOCKED asserted by device — alert raised, writes paused","err");
+    clearTimeout(blockedTimer);
+    blockedTimer=setTimeout(()=>{
+      f.blocked=false;
+      J("FANBLOCKED cleared — control resumed","ok");
+    }, 6000);
+  }
+  out();
+},1000);
+
+out();
+$("nCh").textContent=chanTxt();
+</script>
+</body>
+</html>
