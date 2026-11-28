@@ -44,6 +44,9 @@
 #include <string.h>
 #include <ctype.h>
 #include <wchar.h>
+#include <io.h>                     /* _open_osfhandle, _close            */
+#include <fcntl.h>                  /* _O_WRONLY, _O_BINARY               */
+#include <errno.h>                  /* errno behind a failed stdio open   */
 
 /* GDI+ (wallpaper image conversion): the manager is the only component
  * that touches images, modules never link it */
@@ -51,15 +54,22 @@
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "msimg32.lib")   /* GradientFill                     */
 
+#include "ghpath.h"                   /* the About card's GitHub mark     */
+
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
 
 #define APP_EXE_NAME     L"EXStar Hub.exe"
 #define APP_EXE_A        "EXStar Hub.exe"
-#define MANAGER_VERSION  L"1.8.0"   /* keep in sync with $version in build.ps1 */
+#define MANAGER_VERSION  L"2.0.0"   /* keep in sync with $version in build.ps1 */
 #define PROXY_MARKER     L"ExStarMod.winmm.dll"   /* OriginalFilename of our proxy */
+/* The folder the interface opens with. A test build may point it at a copy
+ * of the install tree (/DDEFAULT_APP_DIR=\"...\"), which is how the Settings
+ * page gets clicked through without touching a real installation. */
+#ifndef DEFAULT_APP_DIR
 #define DEFAULT_APP_DIR  "C:\\Program Files\\Shining3d\\EXStar Hub"
+#endif
 /* The vendor freezes the exe ProductVersion (the "file stamp", still
  * 3.1.49 across the 2.0.0-45 -> 2.1.0-10 update) and releases under the
  * product number kept in the uninstall registry key. Compatibility is
@@ -169,7 +179,7 @@ static const ModDef g_mods[MAX_MODS] = {
     { "gpu_gate", L"GPU Gate", "1.0.0",
       L"integrated GPUs (e.g. Radeon 780M) pass the startup GPU check - one memory byte, files untouched",
       L"MOD_GPU_GATE", L"MOD_GPU_GATE_INI",
-      NULL, 0, NULL, 0, NULL, FALSE },
+      NULL, 0, NULL, 0, NULL, TRUE },
     { "selective_mesh", L"Selective Mesh", "1.8.0",
       L"hide a scan's eye to leave it out of the common mesh; the scan keeps "
       L"its data",
@@ -737,8 +747,11 @@ static void iniPathFor(char *out, size_t cap, const char *rel)
 
 /* ------------------------------------------------------------------ */
 /* flat "key = value" file editing (modules\<id>.ini)                  */
-/* keeps every other line (comments included); replaces the first      */
-/* `key` line, appends when absent; creates the file when missing      */
+/* keeps every other line (comments included); on the first `key` line */
+/* it writes the new value and leaves the rest of that line alone -    */
+/* the alignment and the explanatory comment behind the value are what */
+/* make these files worth reading by hand; appends when absent, and    */
+/* creates the file when missing                                       */
 /* ------------------------------------------------------------------ */
 
 static BOOL iniSetKeyFile(const char *path, const char *key, const char *value)
@@ -784,8 +797,23 @@ static BOOL iniSetKeyFile(const char *path, const char *key, const char *value)
             while (*k == ' ' || *k == '\t')
                 k++;
             if (*k == '=') {
+                /* only the value changes: everything before it (indent, the
+                 * key, the padding that lines the '=' signs up) and the
+                 * comment behind it stay exactly as the file had them */
+                char *v = k + 1, *sp = k + 1, *c;
+                int head = (int) (k - ln) + 1;
+
+                while (*sp == ' ' || *sp == '\t')
+                    sp++;
+                /* the value ends at its first blank; whatever follows it -
+                 * the gap and the comment - belongs to the file, not to us */
+                for (c = sp; *c && *c != ' ' && *c != '\t' && *c != ';'
+                     && *c != '#'; c++)
+                    ;
                 wp2 += (size_t)snprintf(out + wp2, sizeof out - wp2,
-                                        "%s = %s\r\n", key, value);
+                                        "%.*s%.*s%s%s\r\n",
+                                        head, ln, (int) (sp - v), v,
+                                        value, c);
                 replaced = TRUE;
                 continue;
             }
@@ -1170,10 +1198,20 @@ static void applyPreset(int idx, int p)
  *                          the application directory at all
  *   [host] sibling_modules - which modules may load in those processes
  *
- * Two modules genuinely need a second process: marker_quality only ever
+ * Three modules genuinely need a second process: marker_quality only ever
  * sees scan frames in scanservice.exe (that is where the vendor
- * HandlePrjFile::putFrameDataIntoFile runs) and selective_mesh only ever
- * sees the post-mesh data there (the Mesh Model window is built from it).
+ * HandlePrjFile::putFrameDataIntoFile runs), selective_mesh only ever
+ * sees the post-mesh data there (the Mesh Model window is built from it),
+ * and gpu_gate's target function is called nowhere else - the startup GPU
+ * check (Sn3DSpeckleNew::device_detect) runs in scanservice.exe, so a
+ * gpu_gate that loads only in the hub patches a copy nothing consults and
+ * the RTX 3060 dialog stays. 1.8.0 dropped that flag with the note "never
+ * ran there", contradicting the module's own shipped self-test (2026-11-19:
+ * gate relaxed at 0x1AB6B5 inside scanservice, via hand-written sibling
+ * keys); the field machine then proved which side was right.  Restored in
+ * 1.8.1; the proof also covers safety - the module is one SEH-guarded byte
+ * write with no hooks, nothing like the hooking modules behind the
+ * 2026-11-24 scanservice abort.
  *
  * Until 1.8.0 the two sibling keys were hand-maintained on purpose: a
  * writer that trusted an unverified flag re-armed a six-module
@@ -1571,10 +1609,25 @@ static BOOL  g_journalOn = TRUE;
 /* the settings-page behaviour controls (switch + zoom slider); the
  * journal switch paints through paintSwitch with this sentinel idx */
 #define JSW_IDX (-7)
+/* the diagnostics switch needs a sentinel of its own: g_ctrls[] holds the
+ * modules plus the two Settings buttons, so index g_modCount + 2 is already
+ * taken by the first slider row */
+#define DSW_IDX (-8)
 static Anim       g_journalSwA;
+static Anim       g_diagSwA;
 static ExCtrl     g_zoomCtl;
 static ExCtrl     g_journalCtl;
+static ExCtrl     g_diagCtl;                 /* the support-log switch  */
+static ExCtrl     g_reportCtl;               /* the Save report pill    */
+static ExCtrl     g_gitCtl;                  /* the GitHub row in About */
 static RECT       g_setSwR, g_setZoomR;
+static RECT       g_setDbgR, g_setRepR, g_setGitR;
+
+/* the one place the project's address is spelled; the About card shows it,
+ * clicking it opens the browser, and the support report ends with it */
+#define GH_URL   L"https://github.com/LeXcite/EXStar_Hub_mod"
+#define GH_LABEL L"github.com/LeXcite/EXStar_Hub_mod"   /* what the card shows */
+
 static BOOL       g_zoomDrag;
 static const SliderDef g_zoomDef = {
     "ui_zoom", L"UI zoom", 0.5f, 2.0f, 1.0f, FALSE, L"x", 0.0f, 0.1f, FALSE
@@ -1654,6 +1707,7 @@ static void journalAppend(const SYSTEMTIME *t, int lvl, const wchar_t *txt)
     fclose(f);
 }
 
+
 /* Fixed dark palette - the exact design tokens of the approved mockup
  * (bg #1b1b1b, sidebar #171717, card #262626, line #3d3d3d, text
  * #f5f5f5 / #9b9b9b / #6e6e6e, accent #4cc2ff and the 135deg gradient
@@ -1669,6 +1723,8 @@ static void journalAppend(const SYSTEMTIME *t, int lvl, const wchar_t *txt)
 #define C_TEXT2   RGB(155, 155, 155)
 #define C_TEXT3   RGB(110, 110, 110)
 #define C_CHIP    RGB(36, 36, 36)     /* chips / buttons #242424         */
+#define C_VCHIP   RGB(44, 44, 44)     /* card title chip #2c2c2c         */
+#define C_TRACK   RGB(51, 51, 51)     /* progress bar rail #333333       */
 #define C_FIELD   RGB(33, 33, 33)     /* input wells #212121             */
 #define C_PILL    RGB(35, 35, 35)     /* preset pills #232323            */
 #define C_LOG     RGB(21, 21, 21)     /* journal #151515                 */
@@ -1764,7 +1820,8 @@ typedef struct {
 static CardGeo g_geo[MAX_MODS];
 
 /* Settings page geometry (owner-drawn cards, one real EDIT inside) */
-static RECT g_setC[4];                   /* path / about / danger / extra  */
+static RECT g_setC[5];                   /* path / about / danger / extra
+                                          * / diagnostics (right column)  */
 static RECT g_setBtn[2];                 /* Browse / Restore stock         */
 static RECT g_setField;                  /* folder field well              */
 
@@ -2123,6 +2180,79 @@ static void gpDot(const RECT *r, COLORREF col, int a)
                      (Gdiplus::REAL) (r->bottom - r->top));
 }
 
+/* --- the GitHub mark ---------------------------------------------------
+ * The About card links to the project page and shows that page's own mark.
+ * It is drawn rather than pasted: src\ghpath.h carries the official icon's
+ * path (moveto and curveto only), and the loop below turns it into one GDI+
+ * figure - no bitmap resource, no resampled blur at 150 % scaling, and no
+ * hand-drawn approximation that quietly stops looking like the project's
+ * logo.  The figure is built once per icon size in a box of its own and
+ * moved into place with a translate, because a resize moves the card while
+ * the icon keeps its size.  tools\ghpath_lab.c checks the path and this
+ * shape offline. */
+static Gdiplus::GraphicsPath *g_ghPath;
+static Gdiplus::PointF g_pts[1 + 3 * GH_MAX_CUBES];  /* the scaled figure   */
+static int g_ghSide;                  /* the box g_ghPath was built for   */
+static int g_ghBroken;                /* the path did not parse: draw none*/
+
+static void gpOctocat(const RECT *r, COLORREF col, int a)
+{
+    int side = r->right - r->left;
+    Gdiplus::GraphicsState st = 0;
+
+    if (side <= 0 || a <= 0 || g_ghBroken)
+        return;
+    if (g_ghSide != side) {
+        GhPath g;
+        float k = (float) side / 24.0f;
+        int i, n = 0;
+
+        ghParse(&g, GH_MARK);
+        if (!g.ok || !g.n || g.overflow) {
+            g_ghBroken = 1;
+            return;
+        }
+        /* AddBeziers wants one polyline of control points: the start, then
+         * three per segment. Built in the icon's box scaled to this side,
+         * then translated into place - a resize moves the card, the mark
+         * keeps its size. */
+        g_pts[0].X = g.sx * k;
+        g_pts[0].Y = g.sy * k;
+        n = 1;
+        for (i = 0; i < g.n && n + 3 <= (int) (sizeof g_pts / sizeof g_pts[0]);
+             i++) {
+            g_pts[n].X = g.cube[i].x1 * k;
+            g_pts[n].Y = g.cube[i].y1 * k;
+            g_pts[n + 1].X = g.cube[i].x2 * k;
+            g_pts[n + 1].Y = g.cube[i].y2 * k;
+            g_pts[n + 2].X = g.cube[i].x * k;
+            g_pts[n + 2].Y = g.cube[i].y * k;
+            n += 3;
+        }
+        if (n < 4) {
+            g_ghBroken = 1;
+            return;
+        }
+        if (!g_ghPath)
+            g_ghPath = new Gdiplus::GraphicsPath(Gdiplus::FillModeWinding);
+        g_ghPath->Reset();
+        g_ghPath->StartFigure();
+        if (g_ghPath->AddBeziers(g_pts, n) != Gdiplus::Ok ||
+            g_ghPath->CloseFigure() != Gdiplus::Ok) {
+            g_ghBroken = 1;
+            return;
+        }
+        g_ghSide = side;
+    }
+    st = g_g->Save();
+    g_g->TranslateTransform((Gdiplus::REAL) r->left, (Gdiplus::REAL) r->top);
+    {   Gdiplus::SolidBrush b(gpc(col, a));
+
+        g_g->FillPath(&b, g_ghPath);
+    }
+    g_g->Restore(st);
+}
+
 /* --- painter scope fade ----------------------------------------------
  * The mockup fades every rising element in (rise / pagein / max-height),
  * and GDI has no per-element alpha: every colour goes through FK() and
@@ -2224,6 +2354,7 @@ static void paintSwitch(RECT *r, const ExCtrl *c, BOOL enabled)
 {
     int   i = c->idx;
     float t = (i == JSW_IDX) ? g_journalSwA.cur
+              : (i == DSW_IDX) ? g_diagSwA.cur
               : (i >= 0 && i < g_modCount) ? g_swA[i].cur : 0.0f;
     float tt = t < 0 ? 0 : (t > 1 ? 1 : t);
     float h = enabled ? c->ha.cur : 0.0f;
@@ -3537,63 +3668,781 @@ static LRESULT CALLBACK areaProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 /* ------------------------------------------------------------------ */
-/* Scanner page: the same frame, an empty state in the middle          */
+/* Scanner page: live dashboard over the read-only ssh channel         */
 /* ------------------------------------------------------------------ */
+/*
+ * The card layout of the approved mockup (scanner_ui_mockup.html),
+ * fed by one read-only ssh round trip every few seconds while the
+ * page is visible - the poll thread lives next to the Wi-Fi tool
+ * further down this file. Nothing here writes to the scanner: the
+ * fan and network modules that add control arrive separately, so
+ * their buttons render disabled and say so.
+ *
+ * Provenance of every value is in docs/research/scanner-data-surface
+ * -2026-11-28.md (live verification, section 10): temperatures from
+ * the vendor dev-stat lines + the kernel thermal zone, battery from
+ * the SQ52205 gauge nodes (the Shining3d-power supply class entry is
+ * a kernel test stub and must stay ignored), fan from /dev/hwmon,
+ * channel/quality from iw + the tail of /userdata/logd/tx2.log.
+ */
 
-static void emptyRender(HDC out, RECT *rc)
+/* defined with the poll thread below */
+static void scanPollStart(void);
+static void scanPollStop(void);
+static void scanPollKick(void);
+
+/* ---- snapshot, written by the poll thread, read by the painter ---- */
+typedef struct {
+    BOOL  ok;                       /* last poll answered               */
+    BOOL  everOk;
+    char  ip[16];                   /* transport that answered          */
+    int   t0, girder, snr0, snr1, snr2;  /* °C in tenths, -1 unknown    */
+    int   btemp;                    /* gauge temperature, tenths        */
+    int   pwm, rpm;
+    int   bpct, bmv, bma;           /* % / mV / mA (normalised)         */
+    int   bstat;                    /* 0 unknown 1 dischg 2 charging 3  */
+    int   quality;                  /* AP quality 0..100, -1 unknown    */
+    int   ch, bw;                   /* AP channel, width MHz            */
+    int   polar;                    /* usb-c polarity from the log tail */
+    int   upS;
+    long  dfK, dtK;                 /* userdata free / total KB         */
+    int   pid;
+    char  apst[16];                 /* hostapd state without the prefix */
+    char  cc[8];                    /* regulatory country code          */
+    char  row[128];                 /* the country's channel row        */
+    char  fw[40];                   /* "TX2 V0001" from the kernel tag  */
+    BOOL  inRow;                    /* current ch is in that row        */
+    ULONGLONG lastOk, lastTry;
+    DWORD   rttMs;
+} ScanSnap;
+
+#define SC_JRN_N 8
+typedef struct { wchar_t stamp[16]; wchar_t txt[120]; int tone; } ScJrn;
+
+static CRITICAL_SECTION g_scCs;
+static volatile BOOL    g_scCsOn = FALSE;
+static ScanSnap   g_sc;
+static ScJrn      g_scJrn[SC_JRN_N];
+static int        g_scJrnN;
+static HANDLE     g_scWake, g_scStop, g_scThr;
+static int        g_scY, g_scMaxY;         /* telemetry-grid scroll     */
+
+static void scCs(void) { EnterCriticalSection(&g_scCs); }
+static void scUnc(void) { LeaveCriticalSection(&g_scCs); }
+
+static void scanJournal(const wchar_t *txt, int tone)
+{
+    SYSTEMTIME st;
+    int i, n;
+
+    if (!g_scCsOn)
+        return;
+    scCs();
+    if (g_scJrnN < SC_JRN_N) {
+        n = g_scJrnN++;
+    } else {
+        for (i = 1; i < SC_JRN_N; i++)
+            g_scJrn[i - 1] = g_scJrn[i];
+        n = SC_JRN_N - 1;
+    }
+    GetLocalTime(&st);
+    stampText(&st, g_scJrn[n].stamp);
+    lstrcpynW(g_scJrn[n].txt, txt, 120);
+    g_scJrn[n].tone = tone;
+    scUnc();
+}
+
+/* ---- small painters shared by the cards ---------------------------- */
+static float scCl01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
+
+/* the mockup's .trow .bar: dark track + a 3-stop gradient fill.  When
+ * fill <= 0 only the rail shows; a small f still paints a 2 % sliver. */
+static void scBarFill(HDC dc, int x1, int y, int x2, int h, float f,
+                      COLORREF c1, COLORREF c2, COLORREF c3)
+{
+    RECT b = { x1, y, x2, y + h }, g;
+
+    gpRR(&b, (Gdiplus::REAL) U(2), C_TRACK, AK(255), 0, 0, 0);
+    if (f <= 0.0f)
+        return;
+    g = b;
+    g.right = x1 + (int) ((x2 - x1) * scCl01(f) + 0.5f);
+    if (g.right < b.left + 2)
+        g.right = b.left + 2;               /* the mockup's 2 % sliver */
+    if (g.right > b.right)
+        g.right = b.right;
+    gpGradRR(&g, (Gdiplus::REAL) U(2), c1, c2, c3, AK(255), 0, 0, 0);
+}
+static void scGradBar(HDC dc, int x1, int y, int x2, int h, float f)
+{
+    scBarFill(dc, x1, y, x2, h, f, C_GRAD1, C_GRAD2, C_GRAD3);
+}
+/* the mockup's .stripe: 3 px gradient rail on live cards (gpBegin first) */
+static void scStripe(HDC dc, const RECT *r)
+{
+    RECT s = { r->left, r->top + U(14), r->left + U(3), r->bottom - U(14) };
+
+    if (s.bottom - s.top > U(20))
+        gpGradRR(&s, (Gdiplus::REAL) U(2), C_GRAD1, C_GRAD2, C_GRAD3,
+                 AK(255), 0, 0, 0);
+}
+/* card plate: drop shadow + rounded border (call between gpBegin/gpEnd) */
+static void scCardBg(const RECT *r)
+{
+    RECT sh = *r;
+
+    OffsetRect(&sh, 0, U(2));
+    gpShadow(&sh, U(12), (Gdiplus::REAL) U(10), 0, AK(90));
+    gpRR(r, U(12), C_CARD, AK(255), C_CARDLN, AK(255), 1.0f);
+}
+static void scCardHead(HDC dc, const RECT *r, const wchar_t *ttl,
+                       const wchar_t *chip, const wchar_t *desc)
+{
+    RECT t;
+
+    SetBkMode(dc, TRANSPARENT);
+    SelectObject(dc, g_fontB);
+    SetTextColor(dc, FK(C_TEXT));
+    SetRect(&t, r->left + U(20), r->top + U(13), r->right - U(18),
+            r->top + U(31));
+    DrawTextW(dc, ttl, -1, &t, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if (chip && chip[0]) {        /* the mockup's .vchip, right of the name */
+        int w1 = textMeasW(dc, ttl), cw;
+
+        SelectObject(dc, g_fontS);
+        cw = textMeasW(dc, chip) + U(14);
+        SetRect(&t, r->left + U(20) + w1 + U(8), r->top + U(12),
+                r->left + U(20) + w1 + U(8) + cw, r->top + U(30));
+        gpBegin(dc);
+        gpRR(&t, (Gdiplus::REAL) U(6), C_VCHIP, AK(255), 0, 0, 0);
+        gpEnd();
+        SetTextColor(dc, FK(C_TEXT3));
+        OffsetRect(&t, U(7), 0);
+        DrawTextW(dc, chip, -1, &t, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    }
+    SelectObject(dc, g_fontM);
+    SetTextColor(dc, FK(C_TEXT2));
+    SetRect(&t, r->left + U(20), r->top + U(33), r->right - U(18),
+            r->top + U(47));
+    DrawTextW(dc, desc, -1, &t, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+static void scKv(HDC dc, const RECT *c, int y, const wchar_t *k,
+                 const wchar_t *v, COLORREF vc)
+{
+    RECT t;
+
+    SelectObject(dc, g_fontM);
+    SetTextColor(dc, FK(C_TEXT3));
+    SetRect(&t, c->left + U(20), y, c->left + U(98), y + U(15));
+    DrawTextW(dc, k, -1, &t, DT_LEFT | DT_SINGLELINE);
+    SetTextColor(dc, FK(vc));
+    SetRect(&t, c->left + U(98), y, c->right - U(18), y + U(15));
+    DrawTextW(dc, v, -1, &t, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+/* LED + one line, the mockup's .ledrow */
+static void scLedLine(HDC dc, const RECT *c, int y, COLORREF led,
+                      const wchar_t *txt)
+{
+    RECT d = { c->left + U(21), y + U(3), c->left + U(21) + U(7), y + U(10) };
+
+    gpBegin(dc);
+    gpHalo(&d, U(3), led, (Gdiplus::REAL) U(5), AK(150));
+    gpDot(&d, led, AK(255));
+    gpEnd();
+    SelectObject(dc, g_fontM);
+    SetTextColor(dc, FK(C_TEXT2));
+    SetRect(&d, d.right + U(9), y, c->right - U(16), y + U(16));
+    DrawTextW(dc, txt, -1, &d, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+static void scTenths(wchar_t *o, int cap, int t)
+{
+    if (t < 0) { lstrcpynW(o, L"--", cap); return; }
+    swprintf(o, cap, L"%d.%d", t / 10, t % 10);
+}
+static COLORREF scTempTone(int t)          /* tenths -> led tone        */
+{
+    if (t >= 750) return C_ERR;
+    if (t >= 600) return C_WARN;
+    return C_OK;
+}
+static const wchar_t *scTransport(const ScanSnap *s)
+{
+    return strstr(s->ip, "192.168.40.") ? L"USB NCM" : L"Wi-Fi AP";
+}
+
+/* ---- KPI tile (the Interface page tiles, live-content edition) ------ */
+static void scKpi(HDC dc, RECT *r, const wchar_t *lab, const wchar_t *val,
+                  const wchar_t *unit, COLORREF led, const wchar_t *sub,
+                  float bar)
+{
+    RECT sh = *r, t, d;
+
+    OffsetRect(&sh, 0, U(2));
+    gpShadow(&sh, U(14), (Gdiplus::REAL) U(10), 0, AK(85));
+    gpRR(r, U(14), C_CARD, AK(255), C_CARDLN, AK(255), 1.0f);
+    SetBkMode(dc, TRANSPARENT);
+    SelectObject(dc, g_fontV);
+    SetTextColor(dc, FK(C_TEXT3));
+    SetRect(&t, r->left + U(18), r->top + U(14), r->right - U(14),
+            r->top + U(28));
+    drawSpacedW(dc, lab, &t, U(2), 0, 0);
+
+    SelectObject(dc, g_fontK);
+    SetTextColor(dc, FK(C_TEXT));
+    SetRect(&t, r->left + U(18), r->top + U(28), r->right - U(18),
+            r->top + U(28) + U(30));
+    {   int w1 = textMeasW(dc, val);
+
+        DrawTextW(dc, val, -1, &t, DT_LEFT | DT_TOP | DT_SINGLELINE);
+        SelectObject(dc, g_fontK2);
+        SetTextColor(dc, FK(C_TEXT3));
+        OffsetRect(&t, w1, U(6));
+        DrawTextW(dc, unit, -1, &t, DT_LEFT | DT_TOP | DT_SINGLELINE);
+    }
+    /* dot + sub line */
+    SetRect(&d, r->left + U(19), r->bottom - U(31), r->left + U(19) + U(7),
+            r->bottom - U(31) + U(7));
+    gpHalo(&d, U(3), led, (Gdiplus::REAL) U(5), AK(150));
+    gpDot(&d, led, AK(255));
+    SelectObject(dc, g_fontM);
+    SetTextColor(dc, FK(C_TEXT2));
+    SetRect(&t, d.right + U(9), r->bottom - U(33), r->right - U(14),
+            r->bottom - U(17));
+    DrawTextW(dc, sub, -1, &t, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if (bar >= 0.0f)
+        scGradBar(dc, r->left + U(18), r->bottom - U(19),
+                  r->right - U(18), U(4), bar);
+}
+
+/* all readings unknown: what the page shows before the first answer */
+static void scSnapUnknown(ScanSnap *s)
+{
+    memset(s, 0, sizeof *s);
+    s->t0 = s->girder = s->snr0 = s->snr1 = s->snr2 = s->btemp = -1;
+    s->pwm = s->rpm = s->bpct = s->quality = s->ch = s->bw = -1;
+    s->polar = s->upS = s->pid = -1;
+}
+
+/* the three tiles above the grid: LINK / THERMAL / POWER */
+static void scKpiRow(HDC dc, RECT *k, const ScanSnap *s)
+{
+    wchar_t val[24], sub[96];
+
+    if (s->ok && s->quality >= 0) swprintf(val, 24, L"%d", s->quality);
+    else                          lstrcpynW(val, L"--", 24);
+    if (s->ok)
+        swprintf(sub, 96, L"%s \x00b7 %S \x00b7 %u ms", scTransport(s),
+                 s->ip, (unsigned) s->rttMs);
+    else if (s->everOk)
+        lstrcpynW(sub, L"link lost \x00b7 retrying", 96);
+    else
+        lstrcpynW(sub, L"probing USB \x00b7 AP", 96);
+    scKpi(dc, &k[0], L"SCANNER \x00b7 LINK", val, L" %",
+          s->ok ? C_OK : (s->everOk ? C_ERR : C_TEXT3), sub,
+          s->quality >= 0 ? (float) s->quality / 100.0f : 0.0f);
+
+    scTenths(val, 24, s->t0);
+    if (s->girder >= 0 || s->snr0 >= 0) {
+        int mx = s->snr0 > s->snr1 ? s->snr0 : s->snr1;
+
+        swprintf(sub, 96, L"girder %d.%d \u00b0C \x00b7 snr max %d.%d "
+                 L"\u00b0C",
+                 s->girder < 0 ? 0 : s->girder / 10,
+                 s->girder < 0 ? 0 : s->girder % 10,
+                 mx < 0 ? 0 : mx / 10, mx < 0 ? 0 : mx % 10);
+    } else
+        lstrcpynW(sub, L"core temperature", 96);
+    scKpi(dc, &k[1], L"THERMAL \x00b7 CORE", val, L" \u00b0C",
+          s->t0 >= 0 ? scTempTone(s->t0) : C_TEXT3, sub, -1.0f);
+
+    if (s->bpct >= 0) swprintf(val, 24, L"%d", s->bpct);
+    else              lstrcpynW(val, L"--", 24);
+    if (s->bmv > 0)
+        swprintf(sub, 96, L"%.3f V \x00b7 %c%.2f A \x00b7 %s",
+                 (double) s->bmv / 1000.0, s->bma < 0 ? L'\x2212' : L'+',
+                 (double) (s->bma < 0 ? -s->bma : s->bma) / 1000.0,
+                 s->bstat == 2 ? L"charging" : L"discharging");
+    else
+        lstrcpynW(sub, L"gauge data pending", 96);
+    scKpi(dc, &k[2], L"POWER", val, L" %",
+          s->bpct >= 0 ? (s->bpct <= 15 ? C_ERR : C_OK) : C_TEXT3,
+          sub, -1.0f);
+}
+
+/* ---- the six cards -------------------------------------------------- */
+static void scCardThermal(HDC dc, const RECT *r, const ScanSnap *s)
+{
+    static const wchar_t *const nm[5] =
+        { L"SoC RK3568", L"girder", L"snr0 \x00b7 mono", L"snr1 \x00b7 mono",
+          L"gauge" };
+    int tv[5], i, y;
+    wchar_t v[24];
+
+    tv[0] = s->t0; tv[1] = s->girder; tv[2] = s->snr0; tv[3] = s->snr1;
+    tv[4] = s->btemp;
+    gpBegin(dc);
+    scCardBg(r);
+    for (i = 0; i < 5; i++) {
+        float f = tv[i] < 0 ? 0.0f
+                : (float) (tv[i] - 200) / 600.0f;   /* scale 20..80 °C */
+        y = r->top + U(58) + i * U(20);
+        scGradBar(dc, r->left + U(118), y + U(5), r->right - U(66), U(4), f);
+    }
+    gpEnd();
+    scCardHead(dc, r, L"Thermal map", L"vendor rw",
+               L"SoC, girder and the snr sensors \x00b7 scale 20 \x2026 80 "
+               L"\u00b0C \x00b7 trips 75 / 85 / 115 \u00b0C");
+    for (i = 0; i < 5; i++) {
+        RECT t2;
+        y = r->top + U(56) + i * U(20);
+        SelectObject(dc, g_fontS);
+        SetTextColor(dc, FK(C_TEXT2));
+        SetRect(&t2, r->left + U(20), y, r->left + U(112), y + U(15));
+        DrawTextW(dc, nm[i], -1, &t2, DT_LEFT | DT_SINGLELINE);
+        SetRect(&t2, r->right - U(72), y, r->right - U(18), y + U(15));
+        if (tv[i] < 0) {
+            lstrcpynW(v, L"--", 24);
+            SetTextColor(dc, FK(C_TEXT));
+            DrawTextW(dc, v, -1, &t2, DT_RIGHT | DT_SINGLELINE);
+        } else {
+            static const wchar_t un2[] = L" \u00b0C";
+            int nvW, uvW = textMeasW(dc, un2), x;
+
+            swprintf(v, 24, L"%d.%d", tv[i] / 10, tv[i] % 10);
+            nvW = textMeasW(dc, v);
+            x = t2.right - nvW - uvW;
+            {   RECT nv = { x, t2.top, x + nvW, t2.bottom };
+                SetTextColor(dc, FK(tv[i] >= 600 ? scTempTone(tv[i])
+                                                 : C_TEXT));
+                DrawTextW(dc, v, -1, &nv, DT_LEFT | DT_SINGLELINE);
+            }
+            {   RECT uv = { x + nvW, t2.top, t2.right, t2.bottom };
+                SetTextColor(dc, FK(C_TEXT3));
+                DrawTextW(dc, un2, -1, &uv, DT_LEFT | DT_SINGLELINE);
+            }
+        }
+    }
+    {   /* the mockup's .ledrow, if the card has room under the rows */
+        int mx = -1, k;
+        COLORREF tone = C_OK;
+
+        for (k = 0; k < 5; k++)
+            if (tv[k] > mx) mx = tv[k];
+        if (mx >= 750) tone = C_ERR;
+        else if (mx >= 600) tone = C_WARN;
+        if (r->bottom - (y + U(15)) >= U(20))
+            scLedLine(dc, r, r->bottom - U(22), mx < 0 ? C_TEXT3 : tone,
+                      mx < 0 ? L"no sensor data yet"
+                   : (mx < 600 ? L"all sensors nominal \x00b7 trips not "
+                               L"reached"
+                               : (mx < 750 ? L"WARN band \u2014 approaching "
+                                           L"the kernel trip"
+                                           : L"kernel trip level reached "
+                                             "\u2014 watch the load")));
+    }
+}
+
+static void scCardFan(HDC dc, const RECT *r, const ScanSnap *s)
+{
+    RECT t;
+    wchar_t v[32];
+
+    gpBegin(dc);
+    scCardBg(r);
+    if (s->rpm > 0)
+        scStripe(dc, r);          /* .on in the mockup while the fan spins */
+    gpEnd();
+    scCardHead(dc, r, L"Cooling", L"ssh \x00b7 rw",
+               L"kernel thermal + app_tx2 loop \x00b7 RAM override "
+               L"\x00b7 rollback = reboot");
+    {   int third = (r->right - r->left - U(40)) / 3;
+        int i;
+
+        for (i = 0; i < 3; i++) {
+            int x = r->left + U(20) + i * third;
+
+            SetTextColor(dc, FK(C_TEXT));
+            SetRect(&t, x, r->top + U(54), x + third, r->top + U(54) + U(28));
+            if (i == 2) {
+                SelectObject(dc, g_fontB);
+                lstrcpynW(v, L"auto", 32);      /* kernel + app_tx2 loop  */
+            } else {
+                SelectObject(dc, g_fontK);
+                if (i == 0) {
+                    if (s->rpm >= 1000)
+                        swprintf(v, 32, L"%d %03d", s->rpm / 1000,
+                                 s->rpm % 1000);
+                    else if (s->rpm >= 0) swprintf(v, 32, L"%d", s->rpm);
+                    else                  lstrcpynW(v, L"--", 32);
+                } else {
+                    if (s->pwm >= 0) swprintf(v, 32, L"%d",
+                                              (s->pwm * 100 + 127) / 255);
+                    else             lstrcpynW(v, L"--", 32);
+                }
+            }
+            DrawTextW(dc, v, -1, &t, DT_LEFT | DT_TOP | DT_SINGLELINE);
+            if (i == 1 && s->pwm >= 0) {    /* the mockup's small unit */
+                int w1 = textMeasW(dc, v);
+
+                SelectObject(dc, g_fontK2);
+                SetTextColor(dc, FK(C_TEXT3));
+                OffsetRect(&t, w1, U(6));
+                DrawTextW(dc, L" %", -1, &t, DT_LEFT | DT_TOP | DT_SINGLELINE);
+            }
+            SelectObject(dc, g_fontM);
+            SetTextColor(dc, FK(C_TEXT3));
+            SetRect(&t, x, r->top + U(82), x + third, r->top + U(96));
+            {   wchar_t cat[48];
+
+                if (i == 0) lstrcpynW(cat, L"rpm \x00b7 fan1_input", 48);
+                else if (i == 1)
+                    swprintf(cat, 48, L"duty \x00b7 pwm1 (%d/255)",
+                             s->pwm < 0 ? 0 : s->pwm);
+                else lstrcpynW(cat, L"mode \x00b7 vendor loop", 48);
+                DrawTextW(dc, cat, -1, &t, DT_LEFT | DT_SINGLELINE
+                          | DT_END_ELLIPSIS);
+            }
+        }
+    }
+    scLedLine(dc, r, r->top + U(102), s->rpm >= 0 ? C_OK : C_TEXT3,
+              L"vendor loop live \x00b7 max \x2248 14 200 rpm");
+    SelectObject(dc, g_fontM);
+    SetTextColor(dc, FK(C_TEXT3));
+    SetRect(&t, r->left + U(20), r->bottom - U(30), r->right - U(18),
+            r->bottom - U(14));
+    DrawTextW(dc, L"override + curve control \x2014 module later", -1, &t,
+              DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
+static void scCardPower(HDC dc, const RECT *r, const ScanSnap *s)
+{
+    RECT t;
+    wchar_t v[40];
+    COLORREF led;
+
+    gpBegin(dc);
+    scCardBg(r);
+    /* charge rail; the mockup's blue-grad turns red at the 15 % floor */
+    scBarFill(dc, r->left + U(20), r->top + U(106), r->right - U(20), U(5),
+              s->bpct >= 0 ? (float) s->bpct / 100.0f : 0.0f,
+              s->bpct >= 0 && s->bpct <= 15 ? C_ERR : C_GRAD1,
+              s->bpct >= 0 && s->bpct <= 15 ? C_ERR : C_GRAD2,
+              s->bpct >= 0 && s->bpct <= 15 ? C_ERR : C_GRAD3);
+    gpEnd();
+    scCardHead(dc, r, L"Battery", L"vendor rw",
+               L"SQ52205 gauge + bq25703 charger \x00b7 single cell");
+    {   int third = (r->right - r->left - U(40)) / 3;
+        int i;
+        const wchar_t *lab[3] = { L"charge", L"voltage", L"current" };
+        const wchar_t *un[3]  = { L" %", L" V", L" A" };
+
+        for (i = 0; i < 3; i++) {
+            int x = r->left + U(20) + i * third;
+            int w1;
+
+            SelectObject(dc, g_fontK);
+            SetTextColor(dc, FK(C_TEXT));
+            SetRect(&t, x, r->top + U(54), x + third, r->top + U(54) + U(28));
+            if (i == 0) {
+                if (s->bpct >= 0) swprintf(v, 40, L"%d", s->bpct);
+                else              lstrcpynW(v, L"--", 40);
+            } else if (i == 1) {
+                if (s->bmv > 0)   swprintf(v, 40, L"%.3f", (double) s->bmv / 1000.0);
+                else              lstrcpynW(v, L"--", 40);
+            } else {
+                if (s->bma != 0 || s->bpct >= 0)
+                    swprintf(v, 40, L"%c%.2f", s->bma < 0 ? L'\x2212' : L'+',
+                             (double) (s->bma < 0 ? -s->bma : s->bma) / 1000.0);
+                else              lstrcpynW(v, L"--", 40);
+            }
+            w1 = textMeasW(dc, v);
+            DrawTextW(dc, v, -1, &t, DT_LEFT | DT_TOP | DT_SINGLELINE);
+            if (wcscmp(v, L"--") != 0) {    /* the mockup's small unit */
+                SelectObject(dc, g_fontK2);
+                SetTextColor(dc, FK(C_TEXT3));
+                OffsetRect(&t, w1, U(6));
+                DrawTextW(dc, un[i], -1, &t, DT_LEFT | DT_TOP | DT_SINGLELINE);
+            }
+            SelectObject(dc, g_fontM);
+            SetTextColor(dc, FK(C_TEXT3));
+            SetRect(&t, x, r->top + U(82), x + third, r->top + U(96));
+            DrawTextW(dc, lab[i], -1, &t, DT_LEFT | DT_SINGLELINE);
+        }
+    }
+    led = s->bstat == 2 ? C_ACCENT
+          : (s->bpct >= 0 && s->bpct <= 15 ? C_ERR
+          : (s->bpct >= 0 ? C_OK : C_TEXT3));
+    scLedLine(dc, r, r->top + U(118), led,
+              s->bstat == 1 ? L"discharging \x00b7 gauge OK"
+            : (s->bstat == 2 ? L"charging"
+            : (s->bstat == 3 ? L"full"
+            : (s->bpct >= 0 ? L"not charging" : L"gauge silent"))));
+    SelectObject(dc, g_fontM);
+    SetTextColor(dc, FK(C_TEXT3));
+    SetRect(&t, r->left + U(20), r->bottom - U(30), r->right - U(18),
+            r->bottom - U(14));
+    DrawTextW(dc, L"vendor blocks scan start below 15 %", -1, &t,
+              DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
+static void scCardNet(HDC dc, const RECT *r, const ScanSnap *s)
+{
+    RECT t, b1, b2;
+    wchar_t v[64];
+    int y = r->top + U(54);
+
+    gpBegin(dc);
+    scCardBg(r);
+    if (s->apst[0] && !strcmp(s->apst, "ENABLED"))
+        scStripe(dc, r);          /* .on in the mockup while the AP is up */
+    gpEnd();
+    scCardHead(dc, r, L"Network \x00b7 AP", L"ssh",
+               L"hostapd chanlist 36,40,44,48 \x00b7 SSID / psk never "
+               L"shown");
+    if (s->apst[0])
+        swprintf(v, 64, L"AP \x00b7 %S", s->apst);
+    else
+        lstrcpynW(v, L"--", 64);
+    scKv(dc, r, y, L"mode", v, C_TEXT2);
+    if (s->ch > 0)
+        swprintf(v, 64, L"%d (%d MHz) \x00b7 %s", s->ch, s->bw,
+                 s->inRow ? L"inside local whitelist"
+                          : L"check local whitelist");
+    else
+        lstrcpynW(v, L"--", 64);
+    scKv(dc, r, y + U(20), L"channel", v,
+         s->ch > 0 ? (s->inRow ? C_OK : C_WARN) : C_TEXT3);
+    if (s->quality >= 0) swprintf(v, 64, L"%d %%", s->quality);
+    else                 lstrcpynW(v, L"--", 64);
+    scKv(dc, r, y + U(40), L"quality", v, C_TEXT2);
+    /* the bar rides in the quality row itself: cards can be short */
+    gpBegin(dc);
+    scGradBar(dc, r->left + U(150), y + U(45), r->right - U(52), U(4),
+              s->quality >= 0 ? (float) s->quality / 100.0f : 0.0f);
+    gpEnd();
+    SelectObject(dc, g_fontL);
+    SetTextColor(dc, FK(C_TEXT2));
+    SetRect(&t, r->left + U(98), y + U(58), r->right - U(18), y + U(74));
+    lstrcpynW(v, L"192.168.42.3 \x00b7 192.168.40.3 (NCM)", 64);
+    DrawTextW(dc, v, -1, &t, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(dc, g_fontM);
+    SetTextColor(dc, FK(C_TEXT3));
+    SetRect(&t, r->left + U(20), y + U(58), r->left + U(98), y + U(74));
+    DrawTextW(dc, L"ip \x00b7 ap | usb", -1, &t, DT_LEFT | DT_SINGLELINE);
+    /* controls: the fan/wifi modules come later - shown, not wired */
+    SetRect(&b1, r->left + U(20), r->bottom - U(42),
+            r->left + U(20) + U(110), r->bottom - U(16));
+    SetRect(&b2, b1.right + U(8), b1.top, b1.right + U(8) + U(126), b1.bottom);
+    gpBegin(dc);
+    paintButton(dc, &b1, L"AP restart", 0.0f, 0.0f, FALSE, FALSE, U(8));
+    paintButton(dc, &b2, L"Channels 36-48", 0.0f, 0.0f, FALSE, FALSE, U(8));
+    gpEnd();
+}
+
+static void scCardDev(HDC dc, const RECT *r, const ScanSnap *s)
+{
+    RECT t;
+    wchar_t v[80];
+    int y = r->top + U(54);
+
+    gpBegin(dc);
+    scCardBg(r);
+    scGradBar(dc, r->left + U(112), y + U(100), r->right - U(64), U(4),
+              (s->dtK > 0) ? (float) s->dfK / (float) s->dtK : 0.0f);
+    gpEnd();
+    scCardHead(dc, r, L"Device", L"vendor rw \x00b7 ssh",
+               L"TX2 \x00b7 RK3568 \x00b7 serial hidden by policy");
+    if (s->fw[0]) swprintf(v, 80, L"%S", s->fw);
+    else          lstrcpynW(v, L"--", 80);
+    scKv(dc, r, y, L"firmware", v, C_TEXT2);
+    scKv(dc, r, y + U(19), L"link",
+         s->ok ? scTransport(s) : L"down \x00b7 probing",
+         s->ok ? C_TEXT2 : C_TEXT3);
+    if (s->upS >= 0) {
+        if (s->upS >= 86400) swprintf(v, 80, L"%d d %d h", s->upS / 86400,
+                                      (s->upS % 86400) / 3600);
+        else if (s->upS >= 3600) swprintf(v, 80, L"%d h %d m", s->upS / 3600,
+                                          (s->upS % 3600) / 60);
+        else swprintf(v, 80, L"%d m", s->upS / 60);
+    } else lstrcpynW(v, L"--", 80);
+    scKv(dc, r, y + U(38), L"uptime", v, C_TEXT2);
+    if (s->pid > 0) swprintf(v, 80, L"app_tx2 pid %d \x00b7 polar %d",
+                             s->pid, s->polar);
+    else            lstrcpynW(v, L"--", 80);
+    scKv(dc, r, y + U(57), L"process", v, C_TEXT2);
+    SelectObject(dc, g_fontM);
+    SetTextColor(dc, FK(C_TEXT3));
+    SetRect(&t, r->left + U(20), y + U(96), r->left + U(112), y + U(112));
+    DrawTextW(dc, L"userdata free", -1, &t, DT_LEFT | DT_SINGLELINE);
+    if (s->dtK > 0)
+        swprintf(v, 80, L"%.1f / %ld G", (double) s->dfK / 1048576.0,
+                 (long) (s->dtK / 1048576));
+    else    lstrcpynW(v, L"--", 80);
+    SetTextColor(dc, FK(C_TEXT2));
+    SetRect(&t, r->right - U(60), y + U(96), r->right - U(18), y + U(112));
+    DrawTextW(dc, v, -1, &t, DT_RIGHT | DT_SINGLELINE);
+}
+
+static void scCardLog(HDC dc, const RECT *r, const ScJrn *jr, int n)
+{
+    RECT t;
+    int i, y, rows;
+    static const COLORREF toneCol[5] =
+        { C_LOGTX, C_ACCENT, C_OK, C_WARN, C_ERR };
+
+    gpBegin(dc);
+    scCardBg(r);
+    {   RECT w = { r->left + U(16), r->top + U(50), r->right - U(16),
+                   r->bottom - U(12) };
+        gpRR(&w, U(9), C_LOG, AK(255), C_LOGLN, AK(255), 1.0f);
+    }
+    gpEnd();
+    scCardHead(dc, r, L"Activity", L"session",
+               L"this session \x00b7 newest first");
+    y = r->top + U(58);
+    rows = (r->bottom - U(16) - y) / U(19);
+    if (rows > SC_JRN_N) rows = SC_JRN_N;
+    for (i = 0; i < rows; i++) {
+        const ScJrn *e = (i < n) ? &jr[n - 1 - i] : NULL;
+        RECT st;
+
+        if (!e) break;
+        SelectObject(dc, g_fontL);
+        SetTextColor(dc, FK(C_LOGTS));
+        SetRect(&st, r->left + U(26), y, r->left + U(84), y + U(15));
+        DrawTextW(dc, e->stamp, -1, &st, DT_LEFT | DT_SINGLELINE);
+        SelectObject(dc, g_fontM);
+        SetTextColor(dc, FK(toneCol[e->tone % 5]));
+        SetRect(&t, st.right + U(6), y, r->right - U(24), y + U(15));
+        DrawTextW(dc, e->txt, -1, &t, DT_LEFT | DT_SINGLELINE
+                  | DT_END_ELLIPSIS);
+        y += U(19);
+    }
+    if (!n) {
+        SelectObject(dc, g_fontM);
+        SetTextColor(dc, FK(C_TEXT3));
+        SetRect(&t, r->left + U(26), r->top + U(58), r->right - U(24),
+                r->top + U(74));
+        DrawTextW(dc, L"waiting for the first probe\x2026", -1, &t,
+                  DT_LEFT | DT_SINGLELINE);
+    }
+}
+
+/* ---- the page itself ------------------------------------------------ */
+static void scanRender(HDC out, RECT *rc)
 {
     static const wchar_t *const CAP =
-        L"This section is reserved for scanning-related modules \x2014 they "
-        L"will appear here as cards, exactly like on the Interface page.";
-    RECT r, dr;
-    int cx, mid, i;
+        L"Connect the scanner over USB (the NCM link answers on "
+        L"192.168.40.3) or join its access point (192.168.42.3). The "
+        L"manager probes both every few seconds \x2014 this page only ever "
+        L"reads: temperatures, battery, fan, network, nothing is written.";
+    ScanSnap s;
+    ScJrn jr[SC_JRN_N];
+    RECT card[6], k[3];
+    int w = rc->right, i, cw, rh, jrN = 0;
 
     g_pageH = rc->bottom;
     g_fade = g_pgAlpha.cur;
     washBlit(out, rc, SB_W, PAGE_TOP);
+    if (g_scCsOn) {               /* one consistent snapshot, under lock  */
+        scCs();
+        s = g_sc;
+        jrN = g_scJrnN;
+        if (jrN > SC_JRN_N) jrN = SC_JRN_N;
+        for (i = 0; i < jrN; i++)
+            jr[i] = g_scJrn[i];
+        scUnc();
+    } else {
+        scSnapUnknown(&s);
+    }
+
     gpBegin(out);
-    paintKpis(out, rc->right, PAGE_SC);
-    SetBkMode(out, TRANSPARENT);
-    paintSecLabel(out, rc->right, L"SCANNER MODULES");
-
-    SetRect(&r, PAGE_PAD, GRID_TOP, rc->right - PAGE_PAD, GRID_TOP + U(360));
-    if (r.bottom > rc->bottom - U(10))
-        r.bottom = rc->bottom - U(10);
-    if (r.bottom > r.top + U(120))
-        gpDashedRR(&r, U(16), RGB(58, 58, 58), 255);
+    kpiRects(w, k);
+    scKpiRow(out, k, &s);
     gpEnd();
-    if (r.bottom > r.top + U(120)) {
-        int ty;
+    SetBkMode(out, TRANSPARENT);
+    gpBegin(out);                     /* the label draws a gpRule stroke */
+    paintSecLabel(out, w, L"DEVICE TELEMETRY");
+    gpEnd();
 
-        cx  = (r.left + r.right) / 2;
-        mid = (r.top + r.bottom) / 2;
-        ty  = mid - U(56);
-        SetBkMode(out, TRANSPARENT);
-        SelectObject(out, g_fontB);
-        SetTextColor(out, FK(C_TEXT));
-        SetRect(&dr, r.left, ty, r.right, ty + U(22));
-        DrawTextW(out, L"No scanner modules yet", -1, &dr,
-                  DT_CENTER | DT_SINGLELINE);
-        SelectObject(out, g_fontS);
-        SetTextColor(out, FK(C_TEXT2));
-        SetRect(&dr, cx - U(230), ty + U(28), cx + U(230), ty + U(84));
-        DrawTextW(out, CAP, -1, &dr, DT_CENTER | DT_WORDBREAK);
-        gpBegin(out);                   /* the three breathing dots */
-        for (i = 0; i < 3; i++) {
-            ULONGLONG t0 = (GetTickCount64() / 400 + (ULONGLONG) i) % 4;
-            float d = (float) t0 / 4.0f;
-            float a = d < 0.5f ? 1.0f - d * 2.0f : (d - 0.5f) * 2.0f;
-            RECT q = { cx - U(12) + i * U(12), ty + U(96),
-                       cx - U(6) + i * U(12), ty + U(102) };
+    cw = (w - 2 * PAGE_PAD - CARD_GAP) / 2;
+    if (cw < U(250)) cw = U(250);
+    rh = (rc->bottom - GRID_TOP - 2 * CARD_GAP - U(4)) / 3;
+    if (rh < U(180)) rh = U(180);
+    g_scMaxY = GRID_TOP + 3 * rh + 2 * CARD_GAP + U(12) - rc->bottom;
+    if (g_scMaxY < 0) g_scMaxY = 0;
+    if (g_scY > g_scMaxY) g_scY = g_scMaxY;
+    {   /* the grid scrolls under its own section label */
+        RECT cv = { 0, GRID_TOP, w, rc->bottom };
 
-            gpDot(&q, mix(RGB(66, 66, 66), C_ACCENT, a), 255);
+        SaveDC(out);
+        IntersectClipRect(out, cv.left, cv.top, cv.right, cv.bottom);
+    }
+    for (i = 0; i < 6; i++) {
+        int x = PAGE_PAD + (i & 1) * (cw + CARD_GAP);
+        int y = GRID_TOP + (i >> 1) * (rh + CARD_GAP) - g_scY;
+
+        SetRect(&card[i], x, y, x + cw, y + rh);
+    }
+    if (!s.everOk) {
+        /* nothing seen yet: the old dashed panel, scanner-flavoured  */
+        RECT r = card[0], dr;
+        int cx, ty;
+
+        r.right = card[1].right;
+        r.bottom = card[3].bottom;
+        gpBegin(out);
+        if (r.bottom > r.top + U(120))
+            gpDashedRR(&r, U(16), RGB(58, 58, 58), 255);
+        gpEnd();
+        if (r.bottom > r.top + U(120)) {
+            cx = (r.left + r.right) / 2;
+            ty = (r.top + r.bottom) / 2 - U(64);
+            SelectObject(out, g_fontB);
+            SetTextColor(out, FK(C_TEXT));
+            SetRect(&dr, r.left, ty, r.right, ty + U(22));
+            DrawTextW(out, L"Scanner not reachable", -1, &dr,
+                      DT_CENTER | DT_SINGLELINE);
+            SelectObject(out, g_fontS);
+            SetTextColor(out, FK(C_TEXT2));
+            SetRect(&dr, cx - U(240), ty + U(28), cx + U(240), ty + U(96));
+            DrawTextW(out, CAP, -1, &dr, DT_CENTER | DT_WORDBREAK);
+            gpBegin(out);               /* the three breathing dots */
+            for (i = 0; i < 3; i++) {
+                ULONGLONG t0 = (GetTickCount64() / 400 + (ULONGLONG) i) % 4;
+                float d = (float) t0 / 4.0f;
+                float a = d < 0.5f ? 1.0f - d * 2.0f : (d - 0.5f) * 2.0f;
+                RECT q = { cx - U(12) + i * U(12), ty + U(108),
+                           cx - U(6) + i * U(12), ty + U(114) };
+
+                gpDot(&q, mix(RGB(66, 66, 66), C_ACCENT, a), 255);
+            }
+            gpEnd();
         }
+    } else {
+        scCardThermal(out, &card[0], &s);
+        scCardFan(out, &card[1], &s);
+        scCardPower(out, &card[2], &s);
+        scCardNet(out, &card[3], &s);
+    }
+    scCardDev(out, &card[4], &s);
+    scCardLog(out, &card[5], jr, jrN);
+    if (g_scMaxY > 0) {
+        int vh = rc->bottom - GRID_TOP;
+        int th = (int) ((float) vh * vh / (vh + g_scMaxY));
+        int ty2 = GRID_TOP + (int) ((float) (vh - th) * g_scY / g_scMaxY);
+        RECT tb = { rc->right - U(7), ty2, rc->right - U(4), ty2 + th };
+
+        if (th < U(28)) { tb.top = ty2 + (th - U(28)) / 2; tb.bottom = tb.top + U(28); }
+        gpBegin(out);
+        gpRR(&tb, U(2), RGB(64, 64, 64), AK(255), 0, 0, 0);
         gpEnd();
     }
+    RestoreDC(out, -1);
     g_fade = 1.0f;
 }
 
-static LRESULT CALLBACK emptyProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+static LRESULT CALLBACK scanProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
     case WM_ERASEBKGND:
@@ -3613,7 +4462,7 @@ static LRESULT CALLBACK emptyProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         mem = CreateCompatibleDC(dc);
         bmp = CreateCompatibleBitmap(dc, w, hh);
         obmp = (HBITMAP) SelectObject(mem, bmp);
-        emptyRender(mem, &rc);
+        scanRender(mem, &rc);
         if (a < 0.995f || sl > 0.005f) {
             BLENDFUNCTION bf;
 
@@ -3633,6 +4482,24 @@ static LRESULT CALLBACK emptyProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_SIZE:
         InvalidateRect(h, NULL, TRUE);
+        return 0;
+    case WM_MOUSEWHEEL:
+        g_scY -= GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA * U(60);
+        if (g_scY < 0) g_scY = 0;
+        if (g_scY > g_scMaxY) g_scY = g_scMaxY;
+        InvalidateRect(h, NULL, TRUE);
+        return 0;
+    case WM_KEYDOWN:
+        if (wp == VK_UP || wp == VK_DOWN) {
+            g_scY += (wp == VK_DOWN ? U(60) : -U(60));
+            if (g_scY < 0) g_scY = 0;
+            if (g_scY > g_scMaxY) g_scY = g_scMaxY;
+            InvalidateRect(h, NULL, TRUE);
+            return 0;
+        }
+        return DefWindowProcW(h, msg, wp, lp);
+    case WM_LBUTTONDBLCLK:
+        scanPollKick();                 /* refresh now */
         return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
@@ -3890,6 +4757,516 @@ static LRESULT CALLBACK navProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 /* ------------------------------------------------------------------ */
+/* support log - one switch for everything the mods write               */
+/*                                                                      */
+/* [host] log in modules.ini is the gate: host.c opens                  */
+/* %LOCALAPPDATA%\ExStarHubMods\mod.log only when that key reads 1, and  */
+/* every module writes through the host's logger, so with the key off    */
+/* nothing is written anywhere.  Each module has its own `verbose` for    */
+/* the per-decision detail (calibration, heartbeats, gate reasons); the   */
+/* attach lines and the failures ignore it, so an install that refused or */
+/* a module that could not find its anchor still says so even while the   */
+/* switch is off.  The card writes both tiers, because "turn the logs on" */
+/* from a user means both, and templates that shipped verbose = 1 made    */
+/* the two tiers impossible to tell apart.                               */
+/*                                                                      */
+/* modules.ini is the truth, not a manager preference: the card shows     */
+/* what the next start of EXStar Hub will actually do even when the file  */
+/* was edited by hand, and install/remove leave the value alone, so the   */
+/* switch cannot be reset behind the user's back.                         */
+/* ------------------------------------------------------------------ */
+static int g_diagOn;
+
+static void modsIniPath(char *out, size_t cap)
+{
+    iniPathFor(out, cap, "modules.ini");
+}
+
+static void supportLogPathA(char *out, size_t cap)
+{
+    char base[MAX_PATH] = "";
+
+    out[0] = 0;
+    if (GetEnvironmentVariableA("LOCALAPPDATA", base, MAX_PATH) > 0)
+        snprintf(out, cap, "%s\\ExStarHubMods\\mod.log", base);
+}
+
+/* the state as the file holds it right now - hand edits included */
+static void diagRead(void)
+{
+    char p[MAX_PATH];
+    IniDoc d;
+    int i, j;
+
+    g_diagOn = 0;
+    modsIniPath(p, sizeof p);
+    if (!iniLoad(&d, p))
+        return;
+    for (i = 0; i < d.n; i++)
+        if (_stricmp(d.sec[i].name, "host") == 0)
+            for (j = 0; j < d.sec[i].n; j++)
+                if (_stricmp(d.sec[i].kv[j].key, "log") == 0)
+                    g_diagOn = atoi(d.sec[i].kv[j].val) != 0;
+}
+
+/* the per-module detail flag, installed modules only: writeIniSetting would
+ * otherwise create an ini from the template for a module that is not
+ * installed at all.  Returns how many files took the value. */
+static int diagWriteModules(BOOL on)
+{
+    int i, done = 0;
+
+    for (i = 0; i < g_modCount; i++) {
+        char rel[MAX_PATH], abs[MAX_PATH];
+
+        snprintf(rel, sizeof rel, "modules\\%s.ini", g_mods[i].id);
+        iniPathFor(abs, sizeof abs, rel);
+        if (!pathExistsA(abs))
+            continue;
+        if (writeIniSetting(i, "verbose", on ? "1" : "0") == 1)
+            done++;
+    }
+    return done;
+}
+
+static BOOL diagApply(BOOL on)
+{
+    char p[MAX_PATH];
+    IniDoc d;
+    Sec *hs;
+    int mods;
+
+    modsIniPath(p, sizeof p);
+    if (!iniLoad(&d, p)) {
+        report(L"There is no modules.ini in the application folder, so there "
+               L"is nothing to switch on.  Install the mods first.");
+        return FALSE;
+    }
+    hs = iniSec(&d, "host");
+    if (!hs) {
+        report(L"modules.ini in that folder has no [host] section, so it is "
+               L"not a file this manager wrote.  Nothing was changed.");
+        return FALSE;
+    }
+    iniSet(hs, "log", on ? "1" : "0");
+    if (!iniSave(&d, p)) {
+        reportWriteErr("modules.ini", GetLastError());
+        return FALSE;
+    }
+    mods = diagWriteModules(on);
+    g_diagOn = on ? 1 : 0;
+    /* one wording, one argument list: a format chosen by a condition has to
+     * match the arguments either way, and the shorter form of an earlier
+     * version read the module count as the pointer behind %ls - that is how
+     * the manager died on the first flip of this switch */
+    status(on ? L"Diagnostics log ON - detail in %d module(s), takes effect "
+               L"when EXStar Hub restarts"
+              : L"Diagnostics log OFF - %d module(s) quiet, takes effect "
+                L"when EXStar Hub restarts",
+           mods);
+    return TRUE;
+}
+
+/* the line under the switch: what mod.log holds right now. Said the way
+ * Explorer says it, because that is the only proof the switch did anything,
+ * and a size without a date cannot tell a growing log from a dead one */
+static void diagStateLine(wchar_t *out, size_t cap)
+{
+    char logA[MAX_PATH];
+    wchar_t logW[MAX_PATH * 2];
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+
+    out[0] = 0;
+    supportLogPathA(logA, sizeof logA);
+    if (!logA[0]) {
+        wcsncpy(out, L"%%LOCALAPPDATA%% is not in the environment", cap - 1);
+        out[cap - 1] = 0;
+        return;
+    }
+    a2w(logA, logW, (int) (sizeof logW / sizeof logW[0]));
+    if (!GetFileAttributesExW(logW, GetFileExInfoStandard, &fa)) {
+        wcsncpy(out, L"mod.log has not been created yet", cap - 1);
+        out[cap - 1] = 0;
+        return;
+    }
+    {   unsigned long long cb =
+            ((unsigned long long) fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+        FILETIME loc;
+        SYSTEMTIME lt;
+        wchar_t sz[32];
+
+        if (cb < 1024)
+            swprintf(sz, 32, L"%llu B", cb);
+        else if (cb < 1024ull * 1024)
+            swprintf(sz, 32, L"%llu KB", cb / 1024ull);
+        else
+            swprintf(sz, 32, L"%.1f MB", (double) cb / (1024.0 * 1024.0));
+        if (FileTimeToLocalFileTime(&fa.ftLastWriteTime, &loc) &&
+            FileTimeToSystemTime(&loc, &lt))
+            swprintf(out, cap, L"mod.log  %ls, updated %04d-%02d-%02d "
+                     L"%02d:%02d", sz, lt.wYear, lt.wMonth, lt.wDay,
+                     lt.wHour, lt.wMinute);
+        else
+            swprintf(out, cap, L"mod.log  %ls", sz);
+    }
+    out[cap - 1] = 0;
+}
+
+/* --- the report a user can send ----------------------------------------
+ * Versions, switches, and the logs the mods already keep: everything asked
+ * for in a bug report so far, and nothing that costs the user anything to
+ * hand over - no scan data, no project names, no account information.
+ * Written as UTF-8 with a BOM, the encoding of both logs and of Notepad. */
+#define REP_WIN       65536        /* window searched for the host banner  */
+#define REP_TAIL_LOG  256          /* KB of mod.log                        */
+#define REP_TAIL_JRNL 64           /* KB of the manager journal            */
+
+static void repW(FILE *f, const wchar_t *w)
+{
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    char *u8;
+
+    if (n <= 0)
+        return;
+    u8 = (char *) malloc((size_t) n);
+    if (!u8)
+        return;
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, u8, n, NULL, NULL);
+    fwrite(u8, 1, (size_t) n - 1, f);      /* the NUL is not content       */
+    free(u8);
+}
+
+/* append to the text being built; the whole header goes out as one UTF-8
+ * write, so no line can be half-converted at a buffer edge */
+static void repAdd(wchar_t *buf, size_t cap, const wchar_t *fmt, ...)
+{
+    size_t len = wcslen(buf);
+    va_list ap;
+
+    if (len + 1 >= cap)
+        return;
+    va_start(ap, fmt);
+    _vsnwprintf(buf + len, cap - len, fmt, ap);
+    va_end(ap);
+    buf[cap - 1] = 0;                      /* _vsnwprintf need not         */
+}
+
+/* a file's bytes, or its last `tailKb` kilobytes with the total said out
+ * loud so whoever reads it knows what is missing (the cut can land in the
+ * middle of a line, and a log with a truncated first line looks broken) */
+static void repFile(FILE *f, const wchar_t *path, int tailKb)
+{
+    HANDLE h;
+    LARGE_INTEGER sz;
+    long long total;
+    char *buf;
+    DWORD want = 0, got = 0;
+
+    h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        repW(f, L"  (not present)\r\n");
+        return;
+    }
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0) {
+        repW(f, L"  (empty)\r\n");
+        CloseHandle(h);
+        return;
+    }
+    total = sz.QuadPart;
+    if (tailKb > 0 && total > (long long) tailKb * 1024) {
+        LARGE_INTEGER off;
+
+        off.QuadPart = total - (long long) tailKb * 1024;
+        SetFilePointerEx(h, off, NULL, FILE_BEGIN);
+        want = (DWORD) (total - off.QuadPart);
+        {   wchar_t note[256];
+
+            swprintf(note, 256,
+                     L"  last %d KB of %lld bytes, newest at the bottom "
+                     L"(the cut can land mid-line):\r\n", tailKb, total);
+            repW(f, note);
+        }
+    } else {
+        wchar_t note[128];
+
+        want = (DWORD) total;
+        swprintf(note, 128, L"  %lld bytes:\r\n", total);
+        repW(f, note);
+    }
+    buf = (char *) malloc((size_t) want + 1);
+    if (buf) {
+        if (ReadFile(h, buf, want, &got, NULL) && got) {
+            buf[got] = 0;
+            fwrite(buf, 1, got, f);
+            if (buf[got - 1] != '\n')
+                repW(f, L"\r\n");
+        }
+        free(buf);
+    }
+    CloseHandle(h);
+}
+
+static void repFileA(FILE *f, const char *path, int tailKb)
+{
+    wchar_t w[MAX_PATH * 2];
+
+    a2w(path, w, (int) (sizeof w / sizeof w[0]));
+    repFile(f, w, tailKb);
+}
+
+/* the newest "ExStarRec host <version>" inside one window of the log; the
+ * host writes that line at every start, so the newest one names the host
+    that is installed now - one fewer place for the two version numbers to
+ * disagree */
+static BOOL scanHostTag(HANDLE h, long long start, DWORD len,
+                        char *ver, size_t capVer)
+{
+    static const char TAG[] = "ExStarRec host ";
+    LARGE_INTEGER off;
+    char *buf;
+    DWORD got = 0;
+    const char *found = NULL;
+    size_t i;
+
+    ver[0] = 0;
+    off.QuadPart = start;
+    buf = (char *) malloc((size_t) len + 1);
+    if (!buf)
+        return FALSE;
+    if (!SetFilePointerEx(h, off, NULL, FILE_BEGIN) ||
+        !ReadFile(h, buf, len, &got, NULL) || !got) {
+        free(buf);
+        return FALSE;
+    }
+    buf[got] = 0;
+    for (i = 0; i + sizeof TAG - 1 <= got; i++)
+        if (memcmp(buf + i, TAG, sizeof TAG - 1) == 0)
+            found = buf + i + sizeof TAG - 1;   /* keep the newest */
+    if (found) {
+        size_t n = 0;
+
+        while (n < capVer - 1 &&
+               (isalnum((unsigned char) found[n]) || found[n] == '.'))
+            ver[n++] = found[n];
+        ver[n] = 0;
+    }
+    free(buf);
+    return found && ver[0] != 0;
+}
+
+static void repHostVersion(wchar_t *out, size_t cap)
+{
+    char log[MAX_PATH], ver[32] = "";
+    wchar_t w[MAX_PATH * 2], vw[40];
+    HANDLE h;
+    LARGE_INTEGER sz;
+
+    wcsncpy(out, L"unknown (no mod.log yet)", cap - 1);
+    out[cap - 1] = 0;
+    supportLogPathA(log, sizeof log);
+    if (!log[0])
+        return;
+    a2w(log, w, (int) (sizeof w / sizeof w[0]));
+    h = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0) {
+        long long total = sz.QuadPart;
+
+        if (total > (long long) REP_WIN)
+            scanHostTag(h, total - REP_WIN, REP_WIN, ver, sizeof ver);
+        if (!ver[0])
+            scanHostTag(h, 0,
+                        (DWORD) (total > REP_WIN ? REP_WIN : total),
+                        ver, sizeof ver);
+        if (ver[0]) {
+            a2w(ver, vw, (int) (sizeof vw / sizeof vw[0]));
+            wcsncpy(out, vw, cap - 1);
+            out[cap - 1] = 0;
+        }
+    }
+    CloseHandle(h);
+}
+
+static void repOsLine(wchar_t *out, size_t cap)
+{
+    wchar_t prod[96] = L"", disp[40] = L"", build[32] = L"", ubr[32] = L"";
+    HKEY k;
+
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                      0, KEY_READ | KEY_WOW64_64KEY, &k) == ERROR_SUCCESS) {
+        DWORD t, cb, v, cbd;
+
+        cb = sizeof prod;  t = 0;
+        RegQueryValueExW(k, L"ProductName", NULL, &t, (BYTE *) prod, &cb);
+        cb = sizeof disp;  t = 0;
+        RegQueryValueExW(k, L"DisplayVersion", NULL, &t, (BYTE *) disp, &cb);
+        cb = sizeof build; t = 0;
+        RegQueryValueExW(k, L"CurrentBuild", NULL, &t, (BYTE *) build, &cb);
+        /* UBR is a DWORD, not a string: asking for text leaves the buffer
+         * untouched and the line ends up reading "26300.?" */
+        cbd = sizeof v;
+        if (RegQueryValueExW(k, L"UBR", NULL, NULL, (BYTE *) &v, &cbd)
+                == ERROR_SUCCESS && cbd == sizeof v)
+            swprintf(ubr, sizeof ubr / sizeof ubr[0], L"%lu", (unsigned long) v);
+        RegCloseKey(k);
+    }
+    /* Windows 11 still calls itself "Windows 10" in ProductName */
+    if (_wtoi(build) >= 22000) {
+        wchar_t *ten = wcsstr(prod, L"Windows 10");
+
+        if (ten)
+            ten[9] = L'1';
+    }
+    swprintf(out, cap, L"%ls%ls%ls build %ls%ls%ls (64-bit OS)",
+             prod[0] ? prod : L"Windows",
+             disp[0] ? L" " : L"", disp,
+             build[0] ? build : L"?",
+             ubr[0] ? L"." : L"", ubr);
+}
+
+/* Opens the report where it can: the Desktop first, because that is where a
+ * user looks for a file they were told to attach; the application-data folder
+ * next; Windows last. Each candidate is tried by actually opening the file -
+ * a Desktop that is redirected, read-only or roaming is not something this
+ * program can know in advance. *err keeps the reason for the last failure so
+ * the message can say it. */
+static FILE *repOpen(wchar_t *out, size_t cap, const SYSTEMTIME *t, DWORD *err)
+{
+    static const int TRY[] = { CSIDL_DESKTOPDIRECTORY, CSIDL_LOCAL_APPDATA,
+                               CSIDL_WINDOWS };
+    int i;
+
+    *err = 0;
+    for (i = 0; i < (int) (sizeof TRY / sizeof TRY[0]); i++) {
+        wchar_t dir[MAX_PATH];
+        HANDLE h;
+
+        out[0] = 0;
+        if (FAILED(SHGetFolderPathW(NULL, TRY[i], NULL, SHGFP_TYPE_CURRENT,
+                                    dir)))
+            continue;
+        swprintf(out, cap,
+                 L"%ls\\ExStarHub-support-%04d%02d%02d-%02d%02d%02d.txt",
+                 dir, t->wYear, t->wMonth, t->wDay,
+                 t->wHour, t->wMinute, t->wSecond);
+        h = CreateFileW(out, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) {
+            int fd = _open_osfhandle((intptr_t) h, _O_WRONLY | _O_BINARY);
+            FILE *f;
+
+            if (fd < 0) {
+                *err = (DWORD) errno;
+                CloseHandle(h);
+                return NULL;
+            }
+            f = _fdopen(fd, "wb");
+            if (!f) {
+                *err = (DWORD) errno;
+                _close(fd);
+                CloseHandle(h);
+                return NULL;
+            }
+            return f;
+        }
+        *err = GetLastError();
+    }
+    out[0] = 0;
+    return NULL;
+}
+
+/* TRUE with the open file and its path; FALSE with the reason in *err */
+static BOOL supportReport(wchar_t *out, size_t cap, DWORD *err)
+{
+    SYSTEMTIME t;
+    wchar_t head[4096], jp[MAX_PATH], host[64], os[256], mach[128] = L"?";
+    char log[MAX_PATH], modsIni[MAX_PATH];
+    DWORD cb = (DWORD) (sizeof mach / sizeof mach[0]);
+    FILE *rep;
+    int i;
+
+    GetLocalTime(&t);
+    rep = repOpen(out, cap, &t, err);
+    if (!rep) {
+        out[0] = 0;
+        return FALSE;
+    }
+
+    GetComputerNameExW(ComputerNameDnsHostname, mach, &cb);
+    repHostVersion(host, sizeof host / sizeof host[0]);
+    repOsLine(os, sizeof os / sizeof os[0]);
+    cfgPathW(jp, MAX_PATH, L"journal.log");
+    supportLogPathA(log, sizeof log);
+    modsIniPath(modsIni, sizeof modsIni);
+
+    fputs("\xEF\xBB\xBF", rep);
+    head[0] = 0;
+    repAdd(head, 4096, L"EXStar Hub Mods - support report\r\n"
+             L"=================================================\r\n\r\n"
+             L"This file holds versions, switches and the logs the mods keep.\r\n"
+             L"It holds no scan data, no project names and no account "
+             L"information.\r\n\r\n");
+    repAdd(head, 4096, L"generated    : %04d-%02d-%02d %02d:%02d:%02d "
+             L"(local time)\r\n", t.wYear, t.wMonth, t.wDay,
+             t.wHour, t.wMinute, t.wSecond);
+    repAdd(head, 4096, L"machine      : %ls\r\n", mach[0] ? mach : L"?");
+    repAdd(head, 4096, L"windows      : %ls\r\n\r\n", os);
+    repAdd(head, 4096, L"manager      : %ls\r\n", MANAGER_VERSION);
+    repAdd(head, 4096, L"host         : ExStarRec host %ls\r\n", host);
+    repAdd(head, 4096, L"app folder   : %hs\r\n", g_appDir);
+    repAdd(head, 4096, L"vendor       : product %ls, file stamp %ls%ls\r\n",
+           g_prod[0] ? g_prod : L"?", g_stamp[0] ? g_stamp : L"?",
+           g_verTone == 1 ? L" - not on the manager's tested list" : L"");
+    repAdd(head, 4096, L"diagnostics  : %ls ([host] log = %d)\r\n",
+           g_diagOn ? L"ON" : L"OFF", g_diagOn ? 1 : 0);
+    repAdd(head, 4096, L"mod log      : %hs\r\n", log[0] ? log : "(none)");
+    repAdd(head, 4096, L"manager log  : %ls\r\n", jp);
+    repW(rep, head);
+
+    repW(rep, L"\r\n--- modules.ini (the switches) "
+           L"-------------------------------------\r\n");
+    repFileA(rep, modsIni, 0);
+
+    repW(rep, L"\r\n--- what is installed, and each module's own settings "
+           L"----------\r\n");
+    for (i = 0; i < g_modCount; i++) {
+        wchar_t line[256];
+        char dll[MAX_PATH], ini[MAX_PATH];
+
+        snprintf(dll, sizeof dll, "modules\\%s.dll", g_mods[i].id);
+        iniPathFor(dll, sizeof dll, dll);
+        snprintf(ini, sizeof ini, "modules\\%s.ini", g_mods[i].id);
+        iniPathFor(ini, sizeof ini, ini);
+        swprintf(line, 256, L"\r\n[%hs %hs] dll: %hs\r\n", g_mods[i].id,
+                 g_mods[i].version,
+                 pathExistsA(dll) ? "installed" : "not installed");
+        repW(rep, line);
+        repFileA(rep, ini, 0);
+    }
+
+    repW(rep, L"\r\n--- mod.log "
+           L"----------------------------------------------------\r\n");
+    if (log[0])
+        repFileA(rep, log, REP_TAIL_LOG);
+    else
+        repW(rep, L"  (LOCALAPPDATA was not in the environment)\r\n");
+
+    repW(rep, L"\r\n--- manager journal (its own activity) "
+           L"-------------------------\r\n");
+    repFile(rep, jp, REP_TAIL_JRNL);
+
+    repW(rep, L"\r\nIf this report came from a problem, it can be posted at "
+           L"the project page:\r\nhttps://github.com/LeXcite/EXStar_Hub_mod"
+           L"\r\n");
+    fclose(rep);
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------ */
 /* Settings page: two cards left, info column right                     */
 /* ------------------------------------------------------------------ */
 
@@ -3924,12 +5301,21 @@ static void settingsLayout(HWND h, int w, int hh)
     if (g_setC[3].bottom > hh - U(16))
         g_setC[3].bottom = hh - U(16);
 
-    /* right: about + danger zone */
-    SetRect(&g_setC[1], rx, KPI_TOP, rx + rcw, KPI_TOP + U(124));
-    SetRect(&g_setC[2], rx, g_setC[1].bottom + colGap, rx + rcw,
-            g_setC[1].bottom + colGap + U(188));
+    /* right column: about, diagnostics, danger zone. The danger card is the
+     * one that gives ground when the window is short - caption and button
+     * are the least it can be - and at the smallest supported height the
+     * diagnostics card loses its own footer margin instead of pushing the
+     * danger card out of the page. */
+    y = KPI_TOP;
+    SetRect(&g_setC[1], rx, y, rx + rcw, y + U(168));
+    y = g_setC[1].bottom + colGap;
+    SetRect(&g_setC[4], rx, y, rx + rcw, y + U(156));
+    y = g_setC[4].bottom + colGap;
+    SetRect(&g_setC[2], rx, y, rx + rcw, y + U(172));
     if (g_setC[2].bottom > hh - U(16))
         g_setC[2].bottom = hh - U(16);
+    if (g_setC[2].bottom < g_setC[2].top + U(128))
+        g_setC[2].bottom = g_setC[2].top + U(128);
 
     /* field well + the EDIT inside + Browse to its right */
     {   int bh;
@@ -3962,6 +5348,29 @@ static void settingsLayout(HWND h, int w, int hh)
             g_setC[3].top + U(62) + CD_SW_H);
     SetRect(&g_setZoomR, g_setC[3].left + U(20), g_setC[3].bottom - U(52),
             g_setC[3].right - U(20), g_setC[3].bottom - U(16));
+
+    /* diagnostics card: the switch on its label line, the report pill in
+     * the right-hand corner of the state line (measured to its text the way
+     * Browse is, so the label never has to be ellipsised) */
+    SetRect(&g_setDbgR, g_setC[4].right - U(20) - CD_SW_W,
+            g_setC[4].top + U(86), g_setC[4].right - U(20),
+            g_setC[4].top + U(86) + CD_SW_H);
+    {   int pw = U(30), ph = U(28);
+
+        dc = GetDC(g_pageArea[PAGE_ST]);
+        SelectObject(dc, g_font);
+        pw += textMeasW(dc, L"Save report") + U(8);
+        ReleaseDC(g_pageArea[PAGE_ST], dc);
+        if (pw < U(96))
+            pw = U(96);
+        SetRect(&g_setRepR, g_setC[4].right - U(20) - pw,
+                g_setC[4].bottom - U(14) - ph, g_setC[4].right - U(20),
+                g_setC[4].bottom - U(14));
+    }
+
+    /* the GitHub row, the About card's footer */
+    SetRect(&g_setGitR, g_setC[1].left + U(14), g_setC[1].bottom - U(20) - U(32),
+            g_setC[1].right - U(14), g_setC[1].bottom - U(20));
 }
 
 static void setCardHead(HDC dc, RECT *c, const wchar_t *title)
@@ -3988,6 +5397,9 @@ static void settingsPaint(HWND h, HDC dc, RECT *rc)
     static const wchar_t *const CAP3 =
         L"vendor binaries are never patched - proxy + in-memory hooks "
         L"only. Unofficial research project, MIT licensed.";
+    static const wchar_t *const CAP4 =
+        L"What the mods write to mod.log, in one switch. Off by default; "
+        L"EXStar Hub picks the change up at its next start.";
     wchar_t about[96], line[160];
     int i;
 
@@ -3996,16 +5408,16 @@ static void settingsPaint(HWND h, HDC dc, RECT *rc)
     washBlit(dc, rc, SB_W, PAGE_TOP);
     SetBkMode(dc, TRANSPARENT);
 
-    /* the four cards: shadow, surface, (danger gets a red edge) */
+    /* the five cards: shadow, surface, (danger gets a red edge) */
     gpBegin(dc);
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < 5; i++) {
         RECT sh = g_setC[i];
 
         OffsetRect(&sh, 0, U(2));
         gpShadow(&sh, U(12), (Gdiplus::REAL) U(10), 0, AK(90));
     }
     gpEnd();
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < 5; i++) {
         gpBegin(dc);
         gpRR(&g_setC[i], U(12), C_CARD, AK(255),
              i == 2 ? mix(C_CARDLN, RGB(98, 52, 52), 0.75f) : C_CARDLN,
@@ -4099,7 +5511,10 @@ static void settingsPaint(HWND h, HDC dc, RECT *rc)
     /* --- about ------------------------------------------------------- */
     setCardHead(dc, &g_setC[1], L"About");
     swprintf(about, 96, L"EXStar Mod Manager " MANAGER_VERSION L", pure Win32");
-    {   RECT r;
+    {   RECT r, ir;
+        float hov = g_gitCtl.ha.cur;
+        COLORREF link = mix(C_TEXT2, C_ACCENT, 0.55f + 0.45f * hov);
+        int side = U(20), tw;
 
         SelectObject(dc, g_font);
         SetTextColor(dc, FK(C_TEXT));
@@ -4109,9 +5524,86 @@ static void settingsPaint(HWND h, HDC dc, RECT *rc)
         SelectObject(dc, g_fontS);
         SetTextColor(dc, FK(C_TEXT2));
         SetRect(&r, g_setC[1].left + U(20), g_setC[1].top + U(68),
-                g_setC[1].right - U(18), g_setC[1].bottom - U(14));
+                g_setC[1].right - U(18), g_setGitR.top - U(8));
         DrawTextW(dc, CAP3, -1, &r, DT_LEFT | DT_WORDBREAK);
+
+        /* the project page, as a link should look: its own mark (drawn from
+         * the icon's path in src\ghpath.h, so it is the mark and not a
+         * drawing of it), the address it opens, a tint on the row under the
+         * cursor and the browser's underline */
+        if (hov > 0.02f) {
+            gpBegin(dc);
+            gpRR(&g_setGitR, U(8), mix(C_CARD, RGB(64, 64, 64), 0.8f),
+                 AK((int) (90 * hov)), 0, 0, 0.0f);
+            gpEnd();
+        }
+        SetRect(&ir, g_setGitR.left + U(12),
+                g_setGitR.top + ((g_setGitR.bottom - g_setGitR.top)
+                                 - side) / 2, 0, 0);
+        ir.right = ir.left + side;
+        ir.bottom = ir.top + side;
+        gpBegin(dc);
+        gpOctocat(&ir, FK(link), (int) (215 + 40 * hov));
+        gpEnd();
+        SelectObject(dc, g_fontM);
+        SetTextColor(dc, FK(link));
+        SetRect(&r, ir.right + U(10), g_setGitR.top,
+                g_setGitR.right - U(12), g_setGitR.bottom);
+        {   RECT cr = r;
+
+            tw = r.right - r.left;
+            if (DrawTextW(dc, GH_LABEL, -1, &cr, DT_LEFT | DT_CALCRECT
+                          | DT_SINGLELINE | DT_NOCLIP) > 0 &&
+                cr.right - r.left < tw)
+                tw = cr.right - r.left;
+            DrawTextW(dc, GH_LABEL, -1, &r, DT_LEFT | DT_VCENTER
+                      | DT_SINGLELINE | DT_END_ELLIPSIS);
+            if (hov > 0.02f && tw > 0) {
+                HPEN p = CreatePen(PS_SOLID, 1, FK(link));
+                HGDIOBJ op = SelectObject(dc, p);
+                int yy = (r.top + r.bottom) / 2 + U(5);
+
+                MoveToEx(dc, r.left, yy, NULL);
+                LineTo(dc, r.left + tw, yy);
+                SelectObject(dc, op);
+                DeleteObject(p);
+            }
+        }
     }
+
+    /* --- diagnostics --------------------------------------------------- */
+    setCardHead(dc, &g_setC[4], L"Diagnostics");
+    {   RECT r;
+        wchar_t st[200];
+
+        SelectObject(dc, g_fontS);
+        SetTextColor(dc, FK(C_TEXT2));
+        SetRect(&r, g_setC[4].left + U(20), g_setC[4].top + U(44),
+                g_setC[4].right - U(18), g_setC[4].top + U(82));
+        DrawTextW(dc, CAP4, -1, &r, DT_LEFT | DT_WORDBREAK);
+
+        SelectObject(dc, g_font);
+        SetTextColor(dc, FK(C_TEXT));
+        SetRect(&r, g_setC[4].left + U(20), g_setC[4].top + U(86),
+                g_setDbgR.left - U(12), g_setDbgR.bottom);
+        DrawTextW(dc, L"Support log", -1, &r, DT_LEFT | DT_VCENTER
+                  | DT_SINGLELINE);
+
+        /* the line that proves the switch does something: what mod.log is
+         * holding right now, or that it does not exist yet */
+        diagStateLine(st, 200);
+        SelectObject(dc, g_fontM);
+        SetTextColor(dc, FK(C_TEXT3));
+        SetRect(&r, g_setC[4].left + U(20), g_setRepR.top,
+                g_setRepR.left - U(12), g_setRepR.bottom);
+        DrawTextW(dc, st, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE
+                  | DT_END_ELLIPSIS);
+    }
+    gpBegin(dc);
+    paintSwitch(&g_setDbgR, &g_diagCtl, g_uiOn);
+    paintButton(dc, &g_setRepR, L"Save report",
+                g_reportCtl.ha.cur, g_reportCtl.pa.cur, FALSE, g_uiOn, U(8));
+    gpEnd();
 
     /* --- danger zone -------------------------------------------------- */
     setCardHead(dc, &g_setC[2], L"Danger zone");
@@ -4148,6 +5640,12 @@ static int settingsHit(HWND h, POINT pt)
         if (PtInRect(&z, pt))
             return 3;                              /* zoom slider      */
     }
+    if (PtInRect(&g_setDbgR, pt))
+        return 4;                                  /* support-log switch */
+    if (PtInRect(&g_setRepR, pt))
+        return 5;                                  /* save support report */
+    if (PtInRect(&g_setGitR, pt))
+        return 6;                                  /* the project page   */
     if (PtInRect(&g_setBtn[0], pt))
         return 0;
     if (PtInRect(&g_setBtn[1], pt))
@@ -4224,6 +5722,9 @@ static LRESULT CALLBACK pageProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         }
         {   float w2 = (hit == 2 && g_uiOn) ? 1.0f : 0.0f;
             float w3 = (hit == 3 && g_uiOn) ? 1.0f : 0.0f;
+            float w4 = (hit == 4 && g_uiOn) ? 1.0f : 0.0f;
+            float w5 = (hit == 5 && g_uiOn) ? 1.0f : 0.0f;
+            float w6 = (hit == 6) ? 1.0f : 0.0f;
 
             if (g_journalCtl.ha.cur != w2) {
                 animTo(&g_journalCtl.ha, w2, 140, EASE_OUT);
@@ -4231,6 +5732,20 @@ static LRESULT CALLBACK pageProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             }
             if (g_zoomCtl.ha.cur != w3) {
                 animTo(&g_zoomCtl.ha, w3, 140, EASE_OUT);
+                dirty = TRUE;
+            }
+            if (g_diagCtl.ha.cur != w4) {
+                animTo(&g_diagCtl.ha, w4, 140, EASE_OUT);
+                dirty = TRUE;
+            }
+            if (g_reportCtl.ha.cur != w5) {
+                animTo(&g_reportCtl.ha, w5, 140, EASE_OUT);
+                dirty = TRUE;
+            }
+            /* the project link opens in a browser and writes nothing, so it
+             * answers even while a job has the rest of the page disabled */
+            if (g_gitCtl.ha.cur != w6) {
+                animTo(&g_gitCtl.ha, w6, 140, EASE_OUT);
                 dirty = TRUE;
             }
         }
@@ -4252,6 +5767,12 @@ static LRESULT CALLBACK pageProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             animTo(&g_journalCtl.ha, 0.0f, 180, EASE_OUT);
         if (g_zoomCtl.ha.cur > 0.0f)
             animTo(&g_zoomCtl.ha, 0.0f, 180, EASE_OUT);
+        if (g_diagCtl.ha.cur > 0.0f)
+            animTo(&g_diagCtl.ha, 0.0f, 180, EASE_OUT);
+        if (g_reportCtl.ha.cur > 0.0f)
+            animTo(&g_reportCtl.ha, 0.0f, 180, EASE_OUT);
+        if (g_gitCtl.ha.cur > 0.0f)
+            animTo(&g_gitCtl.ha, 0.0f, 180, EASE_OUT);
         return 0;
     }
     case WM_SETCURSOR: {
@@ -4280,6 +5801,12 @@ static LRESULT CALLBACK pageProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 animTo(&g_zoomCtl.pa, 1.0f, 90, EASE_OUT);
             } else if (hit == 2) {
                 animTo(&g_journalCtl.pa, 1.0f, 90, EASE_OUT);
+            } else if (hit == 4) {
+                animTo(&g_diagCtl.pa, 1.0f, 90, EASE_OUT);
+            } else if (hit == 5) {
+                animTo(&g_reportCtl.pa, 1.0f, 90, EASE_OUT);
+            } else if (hit == 6) {
+                animTo(&g_gitCtl.pa, 1.0f, 90, EASE_OUT);
             } else {
                 animTo(&g_ctrls[g_modCount + hit].pa, 1.0f, 90, EASE_OUT);
             }
@@ -4322,6 +5849,48 @@ static LRESULT CALLBACK pageProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                        : L"Root journal disabled - logging stopped");
             }
             InvalidateRect(h, NULL, FALSE);
+            return 0;
+        }
+        if (hit == 4) {                   /* support log switch flip    */
+            animTo(&g_diagCtl.pa, 0.0f, 150, EASE_OUT);
+            if (g_uiOn)
+                diagApply(!g_diagOn);     /* says what it did, or why not */
+            animTo(&g_diagSwA, g_diagOn ? 1.0f : 0.0f, 220, EASE_OUT);
+            InvalidateRect(h, NULL, FALSE);
+            return 0;
+        }
+        if (hit == 5) {                   /* the support report          */
+            wchar_t path[MAX_PATH * 3];
+            DWORD err = 0;
+
+            animTo(&g_reportCtl.pa, 0.0f, 150, EASE_OUT);
+            if (g_uiOn) {
+                if (supportReport(path, sizeof path / sizeof path[0], &err)) {
+                    wchar_t arg[MAX_PATH * 3 + 16];
+
+                    status(L"Support report written: %ls", path);
+                    /* show it in Explorer: a file a user cannot find is a
+                     * file they cannot attach to a report */
+                    swprintf(arg, sizeof arg / sizeof arg[0],
+                             L"/select,\"%ls\"", path);
+                    ShellExecuteW(h, L"open", L"explorer.exe", arg, NULL,
+                                  SW_SHOWNORMAL);
+                } else {
+                    report(L"The support report could not be written "
+                           L"(system error %lu). The Desktop, the "
+                           L"application-data folder and the Windows folder "
+                           L"were all tried.", err);
+                }
+            }
+            InvalidateRect(h, NULL, FALSE);
+            return 0;
+        }
+        if (hit == 6) {                   /* the project page            */
+            animTo(&g_gitCtl.pa, 0.0f, 150, EASE_OUT);
+            if ((INT_PTR) ShellExecuteW(h, L"open", GH_URL, NULL, NULL,
+                                        SW_SHOWNORMAL) <= 32)
+                status(L"Could not open the project page in a browser: %ls",
+                       GH_URL);
             return 0;
         }
         if (hit >= 0 && hit <= 1) {
@@ -4430,6 +5999,11 @@ static void goPage(int p)
     if (p == PAGE_ST) {
         RECT rc;
 
+        /* the card tells what the file says, and the file may have changed
+         * since the page was last open (a hand edit, an install that
+         * rewrote modules.ini), so it is read on every visit */
+        diagRead();
+        animAt(&g_diagSwA, g_diagOn ? 1.0f : 0.0f);
         GetClientRect(g_pageArea[p], &rc);
         settingsLayout(g_pageArea[p], rc.right, rc.bottom);
     }
@@ -4440,8 +6014,8 @@ static void goPage(int p)
     animAt(&g_navSelA, (float) p);
     animAt(&g_navPop, 1.0f);                  /* indicator pops on glide */
     animTo(&g_navPop, 0.0f, 420, EASE_BACK);
-    if (p != PAGE_ST)
-        kpiSync(p == PAGE_SC ? PAGE_SC : PAGE_IF);
+    if (p == PAGE_IF)
+        kpiSync(PAGE_IF);       /* the Scanner page paints its own row */
     if (p == PAGE_IF)
         startIntro();
     invalidatePages();
@@ -4474,8 +6048,13 @@ static void animTickAll(HWND hw)
         BOOL m3 = animStep(&g_journalCtl.ha, now);
         BOOL m4 = animStep(&g_journalCtl.pa, now);
         BOOL m5 = animStep(&g_journalSwA, now);
+        BOOL m6 = animStep(&g_diagCtl.ha, now) | animStep(&g_diagCtl.pa, now);
+        BOOL m7 = animStep(&g_diagSwA, now);
+        BOOL m8 = animStep(&g_reportCtl.ha, now)
+                  | animStep(&g_reportCtl.pa, now);
+        BOOL m9 = animStep(&g_gitCtl.ha, now) | animStep(&g_gitCtl.pa, now);
 
-        if (m1 || m2 || m3 || m4 || m5) {
+        if (m1 || m2 || m3 || m4 || m5 || m6 || m7 || m8 || m9) {
             move = TRUE;
             setp = TRUE;
         }
@@ -4747,6 +6326,11 @@ static void refreshChecks(void)
         iniPathFor(abs2, sizeof abs2, rel);
         g_fileHas = pathExistsA(abs2);
     }
+
+    /* the support-log switch reads the same folder too: a different
+     * application, an install or a restore can change [host] log under it */
+    diagRead();
+    animAt(&g_diagSwA, g_diagOn ? 1.0f : 0.0f);
 
     if (g_modArea && g_curPage == PAGE_IF) { /* re-flow (band may close) */
         RECT rc;
@@ -5272,6 +6856,24 @@ static LRESULT CALLBACK wndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
             animAt(&g_journalCtl.ha, 0.0f);
             animAt(&g_journalCtl.pa, 0.0f);
             animAt(&g_journalSwA, g_journalOn ? 1.0f : 0.0f);
+            memset(&g_diagCtl, 0, sizeof g_diagCtl);
+            g_diagCtl.kind = CKIND_SWITCH;
+            g_diagCtl.idx  = DSW_IDX;
+            animAt(&g_diagCtl.ha, 0.0f);
+            animAt(&g_diagCtl.pa, 0.0f);
+            memset(&g_reportCtl, 0, sizeof g_reportCtl);
+            g_reportCtl.kind = CKIND_BUTTON;
+            g_reportCtl.idx  = -1;
+            animAt(&g_reportCtl.ha, 0.0f);
+            animAt(&g_reportCtl.pa, 0.0f);
+            memset(&g_gitCtl, 0, sizeof g_gitCtl);
+            g_gitCtl.kind = CKIND_BUTTON;
+            g_gitCtl.idx  = -1;
+            animAt(&g_gitCtl.ha, 0.0f);
+            animAt(&g_gitCtl.pa, 0.0f);
+            /* the knob shows the state of [host] log; refreshChecks() reads
+             * it below, once the application folder is settled */
+            animAt(&g_diagSwA, 0.0f);
         }
         for (i = 0; i < 3; i++) {
             animAt(&g_navHov[i], 0.0f);
@@ -5299,7 +6901,7 @@ static LRESULT CALLBACK wndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
                     hw, NULL, g_hInst, NULL);
         g_pageArea[PAGE_IF] = g_modArea;
         g_pageArea[PAGE_SC] = CreateWindowExW(0,
-                    L"ExSmEmpty", L"", WS_CHILD,
+                    L"ExSmScan", L"", WS_CHILD,
                     SB_W, PAGE_TOP, cw - SB_W, ch - PAGE_TOP - FOOT2_H,
                     hw, NULL, g_hInst, NULL);
         g_pageArea[PAGE_ST] = CreateWindowExW(0,
@@ -5333,6 +6935,9 @@ static LRESULT CALLBACK wndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
         g_ambientOn = TRUE;
         startIntro();
         animWake();
+        scanPollStart();          /* read-only telemetry thread       */
+        if (GetEnvironmentVariableW(L"EXSM_DEV_PAGE", NULL, 0) > 0)
+            goPage(1);            /* QA hook: open on the Scanner page */
         return 0;
     }
     case WM_GETMINMAXINFO: {
@@ -5510,6 +7115,10 @@ static LRESULT CALLBACK wndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     }
+    case WM_APP + 4:            /* scanner telemetry update ready      */
+        if (g_pageArea[PAGE_SC] && IsWindowVisible(g_pageArea[PAGE_SC]))
+            InvalidateRect(g_pageArea[PAGE_SC], NULL, TRUE);
+        return 0;
     case WM_TIMER:
         if (wp == ANIM_TIMER) {
             animTickAll(hw);
@@ -5532,6 +7141,7 @@ static LRESULT CALLBACK wndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
         KillTimer(hw, ANIM_TIMER);
         KillTimer(hw, AMBIENT_TIMER);
         g_ambientOn = FALSE;
+        scanPollStop();
         PostQuitMessage(0);
         return 0;
     }
@@ -5694,6 +7304,33 @@ static DWORD WINAPI sshStdinWriter(void *p)
     return 0;
 }
 
+/* QA (EXSM_SSHDBG=1): dump the exact command line handed to
+ * CreateProcessW, so the ssh invocation can be replayed by hand */
+static void sshDumpCmdDbg(const wchar_t *cmd)
+{
+    wchar_t dp[MAX_PATH + 24];
+    char du[6400];
+    HANDLE hf;
+
+    if (GetEnvironmentVariableW(L"EXSM_SSHDBG", NULL, 0) <= 0)
+        return;
+    GetTempPathW(MAX_PATH, dp);
+    lstrcpynW(dp + wcslen(dp), L"exsm_sshcmd.txt",
+              MAX_PATH + 24 - (int) wcslen(dp));
+    hf = CreateFileW(dp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                     FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE)
+        return;
+    {   int len = WideCharToMultiByte(CP_UTF8, 0, cmd, -1, du,
+                                      (int) sizeof du, NULL, NULL);
+        DWORD wn = 0;
+
+        if (len > 0)
+            WriteFile(hf, du, (DWORD) len - 1, &wn, NULL);
+    }
+    CloseHandle(hf);
+}
+
 /* run one remote command over ssh; capture stdout+stderr (cap bytes);
  * stdinData (optional) is fed to stdin (any length, feeder thread);
  * returns exit code, -1 on timeout/pipe trouble, -2 when ssh.exe
@@ -5702,22 +7339,40 @@ static int runSsh(const wchar_t *askPath, const wchar_t *khPath,
                   const char *remote, const char *stdinData,
                   char *out, int cap, DWORD timeoutMs)
 {
-    wchar_t cmd[2048], remoteW[3200], khEsc[600];
+    wchar_t cmd[4096], remoteW[3200], khEsc[600];
     STARTUPINFOW si = { sizeof si };
     PROCESS_INFORMATION pi;
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
     HANDLE rdOut, wrOut, rdIn, wrIn, wrThread = NULL;
     SshInArgs ia;
     DWORD rc = 0, rd = 0, n = 0, t0;
-    int ret;
+    int ret, cpos;
 
     lstrcpynW(khEsc, khPath, 590);
     a2w(remote, remoteW, 3200);
-    wsprintfW(cmd,
-        L"ssh.exe -o StrictHostKeyChecking=accept-new "
-        L"-o UserKnownHostsFile=\"%s\" -o ConnectTimeout=8 "
-        L"-o LogLevel=ERROR " SCAN_USER L"@%S \"%s\"",
-        khEsc, g_scanIp, remoteW);
+    /* wsprintfW truncates at 1024 chars, and the telemetry command is
+     * longer: compose the line in pieces instead. */
+    cpos = 0;
+#define SSHAP(s) do {                                                    \
+        const wchar_t *p_ = (s);                                         \
+        while (*p_ && cpos < (int) (sizeof cmd / sizeof *cmd) - 2)       \
+            cmd[cpos++] = *p_++;                                         \
+    } while (0)
+    SSHAP(L"ssh.exe -o StrictHostKeyChecking=accept-new "
+          L"-o UserKnownHostsFile=\"");
+    SSHAP(khEsc);
+    SSHAP(L"\" -o ConnectTimeout=8 -o LogLevel=ERROR " SCAN_USER L"@");
+    {   wchar_t ipW[64];
+        a2w(g_scanIp, ipW, 64);
+        SSHAP(ipW);
+    }
+    SSHAP(L" \"");
+    SSHAP(remoteW);
+    SSHAP(L"\"");
+    cmd[cpos] = 0;
+#undef SSHAP
+
+    sshDumpCmdDbg(cmd);
 
     if (!CreatePipe(&rdOut, &wrOut, &sa, 0)) return -1;
     if (!CreatePipe(&rdIn, &wrIn, &sa, 0)) { CloseHandle(rdOut); return -1; }
@@ -6036,6 +7691,357 @@ static int scannerWifi(const char *mode)
     printf("mode must be status | fix | rollback\n");
     sshDone(ask);
     return 2;
+}
+
+/* ------------------------------------------------------------------ */
+/* Scanner dashboard poll (feeds the cards on the Scanner page)        */
+/* ------------------------------------------------------------------ */
+/*
+ * One read-only ssh round trip per poll: a single shell line of
+ * `echo KEY=$(cat node)` reads plus the tail of the vendor log, so
+ * the whole dashboard costs one connection. USB is probed first,
+ * then the AP; the last good transport is tried first from then on.
+ * Nothing is ever written to the device - same rule as the research
+ * checklist. The thread only polls while the Scanner page is visible
+ * and backs off after failures; double-clicking the page nudges it.
+ */
+
+#define SC_POLL_OK_MS   5000
+#define SC_POLL_BAD_MS  12000
+
+static const char SCAN_TELE_CMD[] =
+    "echo T0=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null); "
+    "echo PWM=$(cat /dev/hwmon/pwm1 2>/dev/null); "
+    "echo RPM=$(cat /dev/hwmon/fan1_input 2>/dev/null); "
+    "echo BP=$(cat /sys/class/power_supply/SQ52205-0/capacity 2>/dev/null); "
+    "echo BV=$(cat /sys/class/power_supply/SQ52205-0/voltage_now "
+    "2>/dev/null); "
+    "echo BC=$(cat /sys/class/power_supply/SQ52205-0/current_now "
+    "2>/dev/null); "
+    "echo BS=$(cat /sys/class/power_supply/SQ52205-0/status 2>/dev/null); "
+    "echo BT=$(cat /sys/class/power_supply/SQ52205-0/temperature "
+    "2>/dev/null); "
+    "echo UP=$(awk '{print $1}' /proc/uptime); "
+    "echo DF=$(df -k /userdata | awk 'NR==2{print $4}'); "
+    "echo DT=$(df -k /userdata | awk 'NR==2{print $2}'); "
+    "echo CH=$(iw dev wlan0 info 2>/dev/null | awk '/channel/{print $2}'); "
+    "echo WD=$(iw dev wlan0 info 2>/dev/null | awk '/width/{print $2}'); "
+    "echo APST=$(hostapd_cli status 2>/dev/null | grep state=); "
+    "cc=$(tr -d '\\040\\011\\012\\015' < /backup/country_code); "
+    "echo CC=$cc; "
+    "echo ROW=$(grep ^$cc: /shining3d/country_code.db); "
+    "echo UN=$(uname -r); "
+    "echo PID=$(pidof app_tx2); "
+    "L=/userdata/logd/tx2.log; "
+    "echo KS=$(tail -c 120000 $L 2>/dev/null | grep -a 'dev stat "
+    "cpu_temp' | tail -1); "
+    "echo KQ=$(tail -c 120000 $L 2>/dev/null | grep -a 'wifi_quality' "
+    "| tail -1); "
+    "echo KT=$(tail -c 120000 $L 2>/dev/null | grep -a 'typec_polar' "
+    "| tail -1)";
+
+/* line-anchored KEY=value lookup; the value is the rest of the line */
+static BOOL scKVn(const char *out, const char *key, char *dst, int cap)
+{
+    const char *p = out;
+    int n = (int) strlen(key);
+
+    while ((p = strstr(p, key)) != NULL) {
+        if (p == out || p[-1] == '\n' || p[-1] == '\r') {
+            const char *q = p + n, *e = q;
+            int m;
+
+            while (*e && *e != '\r' && *e != '\n') e++;
+            while (q < e && *q == ' ') q++;
+            m = (int) (e - q);
+            if (m >= cap) m = cap - 1;
+            memcpy(dst, q, m);
+            dst[m] = 0;
+            return m > 0;
+        }
+        p += n;
+    }
+    return FALSE;
+}
+#define scKV(o, k, d) scKVn((o), (k), (d), (int) sizeof (d))
+/* first number after the given word (dev-stat fields) */
+static BOOL scNum(const char *s, const char *key, int *v)
+{
+    const char *p = strstr(s, key);
+
+    if (!p)
+        return FALSE;
+    p += strlen(key);
+    while (*p && (*p < '0' || *p > '9') && *p != '-')
+        p++;
+    if (!*p)
+        return FALSE;
+    *v = atoi(p);
+    return TRUE;
+}
+/* is ch one of the comma-separated tokens of the country row? */
+static BOOL scRowHas(const char *row, int ch)
+{
+    const char *p = row;
+
+    while (p && *p) {
+        long v;
+        char *e;
+
+        while (*p && (*p < '0' || *p > '9')) p++;
+        if (!*p) break;
+        v = strtol(p, &e, 10);
+        if ((int) v == ch)
+            return TRUE;
+        p = e;
+    }
+    return FALSE;
+}
+
+/* parse one telemetry answer into a fresh snapshot, then publish it
+ * under the lock so the painter never sees a half-filled struct */
+static void scanApplyTele(const char *out, const char *ip, DWORD rtt)
+{
+    ScanSnap n;
+    char b[512];
+    int v;
+
+    scSnapUnknown(&n);
+    n.ok = TRUE;
+    n.everOk = TRUE;
+    n.rttMs = rtt;
+    n.lastTry = n.lastOk = GetTickCount64();
+    lstrcpynA(n.ip, ip, (int) sizeof n.ip);
+
+    if (scKV(out, "T0=", b) && b[0])
+        n.t0 = atoi(b) / 100;               /* m-degC -> tenths         */
+    if (scKV(out, "KS=", b) && b[0]) {      /* the richer vendor line  */
+        if (scNum(b, "cpu_temp", &v))    n.t0 = v * 10;
+        if (scNum(b, "snr0_temp", &v))   n.snr0 = v * 10;
+        if (scNum(b, "snr1_temp", &v))   n.snr1 = v * 10;
+        if (scNum(b, "snr2_temp", &v))   n.snr2 = v * 10;
+        if (scNum(b, "girder_temp", &v)) n.girder = v * 10;
+    }
+    if (scKV(out, "KQ=", b) && b[0] && scNum(b, "wifi_quality", &v))
+        n.quality = v;
+    if (scKV(out, "KT=", b) && b[0] && scNum(b, "typec_polar", &v))
+        n.polar = v;
+    if (scKV(out, "PWM=", b) && b[0])
+        n.pwm = atoi(b);
+    if (scKV(out, "RPM=", b) && b[0])
+        n.rpm = atoi(b);
+    if (scKV(out, "BP=", b) && b[0])
+        n.bpct = atoi(b);
+    if (scKV(out, "BV=", b) && b[0]) {
+        v = atoi(b);
+        if (v > 100000) v /= 1000;          /* uV -> mV                */
+        n.bmv = v;
+    }
+    if (scKV(out, "BC=", b) && b[0]) {
+        v = atoi(b);
+        if (v > 100000 || v < -100000) v /= 1000;   /* uA -> mA        */
+        n.bma = v;
+    }
+    if (scKV(out, "BT=", b) && b[0]) {
+        /* power_supply temperature node: unit varies by driver -
+         * magnitude decides (°C / tenths / milli-degC) -> tenths    */
+        v = atoi(b);
+        if (v >= 1000)       v = v / 100;  /* 31000 -> 310            */
+        else if (v < 100)    v = v * 10;   /* 31    -> 310            */
+        n.btemp = v;                       /* 310 stays               */
+    }
+    if (scKV(out, "BS=", b) && b[0]) {
+        if (strstr(b, "Discharg"))   n.bstat = 1;
+        else if (strstr(b, "Full"))  n.bstat = 3;
+        else if (strstr(b, "Charg")) n.bstat = 2;
+    }
+    if (scKV(out, "UP=", b) && b[0]) n.upS = atoi(b);
+    if (scKV(out, "DF=", b) && b[0]) n.dfK = atol(b);
+    if (scKV(out, "DT=", b) && b[0]) n.dtK = atol(b);
+    if (scKV(out, "CH=", b) && b[0]) n.ch = atoi(b);
+    if (scKV(out, "WD=", b) && b[0]) n.bw = atoi(b);
+    if (scKV(out, "PID=", b) && b[0]) n.pid = atoi(b);
+    if (scKV(out, "APST=", b) && b[0]) {
+        const char *q = strstr(b, "state=");
+        lstrcpynA(n.apst, q ? q + 6 : b, (int) sizeof n.apst);
+    }
+    if (scKV(out, "CC=", b) && b[0])
+        lstrcpynA(n.cc, b, (int) sizeof n.cc);
+    if (scKV(out, "ROW=", b) && b[0]) {
+        lstrcpynA(n.row, b, (int) sizeof n.row);
+        n.inRow = (n.ch > 0) ? scRowHas(n.row, n.ch) : FALSE;
+    }
+    if (scKV(out, "UN=", b) && b[0]) {
+        const char *t = strstr(b, "TX2");
+
+        if (t) {
+            char seg[16];
+            int k = 0;
+
+            t += 3;                        /* skip "TX2"                */
+            if (*t == '-') t++;            /* "-TX2-V0001-ge..."        */
+            while (*t && *t != '-' && k < 12) seg[k++] = *t++;
+            seg[k] = 0;
+            if (seg[0]) wsprintfA(n.fw, "TX2 %s", seg);
+            else        lstrcpynA(n.fw, "TX2", (int) sizeof n.fw);
+        } else
+            lstrcpynA(n.fw, b, (int) sizeof n.fw);
+    }
+    scCs();
+    g_sc = n;
+    scUnc();
+}
+
+static void scanPollMarkFail(void)
+{
+    scCs();
+    g_sc.ok = FALSE;
+    g_sc.lastTry = GetTickCount64();
+    scUnc();
+}
+
+static int g_scGoodIp = 0;    /* 0 = USB first, 1 = AP first          */
+
+static void scanPollOnce(void)
+{
+    static const char *const ips[2] = { "192.168.40.3", "192.168.42.3" };
+    static char out[6200];
+    static BOOL prevOk = FALSE;
+    static int prevCh = -99;
+    wchar_t ask[MAX_PATH + 40], kh[MAX_PATH + 40];
+    wchar_t jrn[220];
+    char errA[2][96];      /* per-attempt first output line, for the   */
+    int errR[2];           /* journal when both hosts fail             */
+    int k, rc = -1, got = -1;
+    DWORD t0 = GetTickCount();
+
+    errA[0][0] = errA[1][0] = 0;
+    errR[0] = errR[1] = -999;
+    for (k = 0; k < 2; k++) {
+        int idx = (g_scGoodIp + k) % 2;
+
+        lstrcpynA(g_scanIp, ips[idx], (int) sizeof g_scanIp);
+        if (!sshPrep(ask, kh))
+            break;
+        rc = runSsh(ask, kh, SCAN_TELE_CMD, NULL, out, (int) sizeof out,
+                    9000);
+        sshDone(ask);
+        if (rc == 0 && strstr(out, "T0=")) {
+            got = idx;
+            break;
+        }
+        {   const char *e = out;
+            int n = 0;
+
+            while (*e == '\r' || *e == '\n') e++;
+            while (*e && *e != '\r' && *e != '\n' && n < 80)
+                errA[idx][n++] = *e++;
+            errA[idx][n] = 0;
+            errR[idx] = rc;
+        }
+    }
+    if (got >= 0) {
+        scanApplyTele(out, ips[got], GetTickCount() - t0);
+        g_scGoodIp = got;
+    } else {
+        scanPollMarkFail();
+        if (!g_sc.everOk) {         /* keep the offline page speaking: */
+            swprintf(jrn, 220, L"usb rc=%d %.60S | ap rc=%d %.60S",
+                     errR[0], errA[0], errR[1], errA[1]);
+            scanJournal(jrn, 3);
+        }
+    }
+
+    /* journal only on transitions, never every poll */
+    if (got >= 0 && !prevOk) {
+        if (g_sc.t0 >= 0)
+            swprintf(jrn, 160,
+                     L"telemetry online via %s \x00b7 %d.%d \u00b0C \x00b7 "
+                     L"fan %d \x00b7 AP ch %d",
+                     scTransport(&g_sc), g_sc.t0 / 10, g_sc.t0 % 10,
+                     g_sc.rpm, g_sc.ch);
+        else
+            swprintf(jrn, 160, L"scanner answered over %s",
+                     scTransport(&g_sc));
+        scanJournal(jrn, 1);
+    } else if (got < 0 && prevOk) {
+        scanJournal(L"scanner not reachable (USB 192.168.40.3, "
+                    L"AP 192.168.42.3)", 4);
+    }
+    if (got >= 0 && g_sc.ch > 0 && prevCh != -99 && g_sc.ch != prevCh) {
+        swprintf(jrn, 160, L"AP channel moved to %d \x00b7 quality %d %%",
+                 g_sc.ch, g_sc.quality);
+        scanJournal(jrn, 1);
+    }
+    prevOk = (got >= 0);
+    if (got >= 0)
+        prevCh = g_sc.ch;
+    if (g_mainHwnd)
+        PostMessageW(g_mainHwnd, WM_APP + 4, got >= 0, 0);
+}
+
+static DWORD WINAPI scanPollThread(void *p)
+{
+    ULONGLONG nextAt = 0;
+    DWORD w, ms;
+
+    (void) p;
+    for (;;) {
+        ULONGLONG now = GetTickCount64();
+
+        ms = 1000;
+        if (nextAt > now && nextAt - now < 1000)
+            ms = (DWORD) (nextAt - now);
+        w = WaitForSingleObject(g_scWake, ms);
+        if (WaitForSingleObject(g_scStop, 0) == WAIT_OBJECT_0)
+            break;
+        if (w == WAIT_OBJECT_0) {           /* double-click nudge       */
+            ResetEvent(g_scWake);
+            nextAt = 0;
+        }
+        if (!g_pageArea[PAGE_SC] || !IsWindowVisible(g_pageArea[PAGE_SC]))
+            continue;
+        now = GetTickCount64();
+        if (nextAt != 0 && now < nextAt)
+            continue;
+        scanPollOnce();
+        nextAt = GetTickCount64()
+                 + (g_sc.ok ? SC_POLL_OK_MS : SC_POLL_BAD_MS);
+    }
+    return 0;
+}
+
+static void scanPollStart(void)
+{
+    if (g_scThr)
+        return;
+    InitializeCriticalSection(&g_scCs);
+    g_scCsOn = TRUE;
+    scSnapUnknown(&g_sc);
+    g_scWake = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_scStop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    scanJournal(L"scanner dashboard armed \x00b7 read-only probe: USB "
+                L"192.168.40.3, AP 192.168.42.3", 0);
+    g_scThr = CreateThread(NULL, 0, scanPollThread, NULL, 0, NULL);
+}
+static void scanPollStop(void)
+{
+    if (!g_scThr)
+        return;
+    SetEvent(g_scStop);
+    SetEvent(g_scWake);
+    WaitForSingleObject(g_scThr, 6000);
+    CloseHandle(g_scThr);
+    CloseHandle(g_scWake);
+    CloseHandle(g_scStop);
+    g_scThr = NULL;
+    g_scCsOn = FALSE;               /* journals become a no-op after    */
+    DeleteCriticalSection(&g_scCs);
+}
+static void scanPollKick(void)
+{
+    if (g_scWake)
+        SetEvent(g_scWake);
 }
 
 /* ------------------------------------------------------------------ */
@@ -7274,10 +9280,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int show)
 
     memset(&wc, 0, sizeof wc);
     wc.cbSize        = sizeof wc;
-    wc.lpfnWndProc   = emptyProc;
+    wc.lpfnWndProc   = scanProc;
     wc.hInstance     = hInst;
     wc.hCursor       = LoadCursor(NULL, IDC_ARROW);
-    wc.lpszClassName = L"ExSmEmpty";
+    wc.lpszClassName = L"ExSmScan";
     RegisterClassExW(&wc);
 
     {   /* dashboard footprint: sidebar + two-column card grid; the
