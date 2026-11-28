@@ -100,6 +100,20 @@ scanservice init_speckle  gpu test result: 1                                (unc
 hub         handle cudaCheckResponse ... (cudaErrorCode 0)(errorCode 1)     (unchanged)
 ```
 
+## Which process has to run it
+
+`device_detect` - the only caller of the patched byte - runs **only in
+`scanservice.exe`** (the hub asks over the bus at splash time); a gpu_gate
+that loads just in the hub patches a copy nothing consults and the stock
+dialog stays. So the module needs its slot in `[host] sibling_modules`,
+which the Mod Manager writes from the card switch (`gpu_gate` is
+`siblingCapable` in the module table). Manager 1.8.0 briefly dropped that
+slot - symptom: card ON, `gpu_gate armed` in the hub's mod.log only, and
+either `host: skipping 'gpu_gate' (not in sibling whitelist)` or a plain
+`(idle)` scanservice host line. Fixed in manager 2.0.0; a machine installed
+with 1.8.0 just needs one fresh manager run (install/toggle rewrites the
+keys).
+
 ## Tuning
 
 ```ini
