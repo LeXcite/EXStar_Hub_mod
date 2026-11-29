@@ -33,7 +33,7 @@ not included in git).
 | laser50 | 1.1.0 | 25+25 laser lines (plane-id remap) + `50 lines` caption |
 | gpu_gate | 1.0.0 | integrated GPUs pass the startup GPU check (one memory byte) |
 | selective_mesh | 1.8.0 | eye-icon driven common-mesh selection (session ini keyed by scan uuid and shared across processes, meta-object eye watch, hook allowlists); 1.5.1+ reads command arguments as pure memory (no Qt calls in the hook), 1.5.2-1.5.5 use the `QStringList` layout measured against the shipped Qt (`tools/qlist_lab.c`); 1.5.6 reads nested command values and proved the viewport half has nothing to intercept (see 2026-11-25 below); 1.5.8 kept a hidden scan hidden on screen across the environment switch - that re-apply hangs the hub, so it is off by default since 1.6.1; 1.6.0 = renamed Selective Mesh; 1.6.2 = the map walk of a watched scene command is hard-bounded (it could spin forever on a non-map argument and hang the hub) - live-verified 2026-11-26; 1.7.0 = a merge this module would leave empty runs as if all eyes were open, reading the merge's own scan list out of the caller's registers (`merge_list.h`, proven by `tools/merge_list_lab.c`); 1.7.1 = that guard accepts the register block on its content, not on an assumed register name (the first live run falsified `rcx == self`); 1.7.2 = `RegCtx` field names match the measured block order - live-verified 2026-11-26 (all eyes hidden -> full mesh, one eye shown -> only visible scans); 1.8.0 = the eye is the only interface: folder/name identity, the `.map.txt` roster, the `merge-select.ini` migration and the vendor `QString` getters are gone, exclusions are dropped when the hub starts (a fresh session shows every scan, like the vendor itself) |
-| ExStarModManager | 2.0.0 | manager: enabling modules, installing/updating payload, resizable window; 1.4.0 = redesigned owner-drawn dark UI (Interface/Scanner/Settings pages, custom dark scrollbar, no native chrome); 1.6.4+ never rewrites the sibling whitelist (one exception: 1.6.9 renames the `merge_select` token of a hand-made list, never adds one); 1.6.9 removes the legacy `merge_select` files and carries its settings to `selective_mesh`; 1.7.0 drops the Selective Mesh "Scan roster" / "Open folder" buttons and the roster window (the eye in the hub is the module's only interface); 1.7.1 retires fps and deletes a leftover `modules\fps.dll` + its `modules.ini` section through the legacy list; 1.7.2 does the same for fitfill; 1.8.0 = **the card is the whole switch**: `writeSiblingKeys()` recomputes `[host] sibling_all`/`sibling_modules` from the toggles on every install and remove, the dead `needsSiblings` field becomes `siblingCapable` (a proven capability, held only by `marker_quality`, `selective_mesh` and - since the fix below - `gpu_gate`), `migrateRenamedIds()` is dropped with the authoritative writer back in place, a leftover `marker_inframe` is deleted through the legacy list, and an unknown CLI option (the retired `--scale`) is reported instead of ignored; **2.0.0** (first MAJOR, the owner's call, built through unpublished internal 1.8.1 + 1.9.0) = the **Scanner** page is a live dashboard: one read-only ssh round trip per poll feeds cards for link/quality (USB NCM first, then AP), SoC + vendor dev-stat temperatures, the SQ52205 battery, fan duty/RPM, AP channel with local-whitelist state, uptime/userdata and a session activity log - no value is ever written back, control buttons (fan, Wi-Fi) render disabled until those modules arrive; plus 1.8.1's Settings > Diagnostics (one switch writes `[host] log` and every installed module's `verbose`, off by default), *Save report* (versions, inis, log tails) and the drawn GitHub mark + link in About, and the gpu_gate sibling-slot fix (its `siblingCapable` restored - see §13); six modules |
+| ExStarModManager | 2.0.0 | manager: enabling modules, installing/updating payload, resizable window; 1.4.0 = redesigned owner-drawn dark UI (Interface/Scanner/Settings pages, custom dark scrollbar, no native chrome); 1.6.4+ never rewrites the sibling whitelist (one exception: 1.6.9 renames the `merge_select` token of a hand-made list, never adds one); 1.6.9 removes the legacy `merge_select` files and carries its settings to `selective_mesh`; 1.7.0 drops the Selective Mesh "Scan roster" / "Open folder" buttons and the roster window (the eye in the hub is the module's only interface); 1.7.1 retires fps and deletes a leftover `modules\fps.dll` + its `modules.ini` section through the legacy list; 1.7.2 does the same for fitfill; 1.8.0 = **the card is the whole switch**: `writeSiblingKeys()` recomputes `[host] sibling_all`/`sibling_modules` from the toggles on every install and remove, the dead `needsSiblings` field becomes `siblingCapable` (a proven capability, held only by `marker_quality`, `selective_mesh` and - since the fix below - `gpu_gate`), `migrateRenamedIds()` is dropped with the authoritative writer back in place, a leftover `marker_inframe` is deleted through the legacy list, and an unknown CLI option (the retired `--scale`) is reported instead of ignored; **2.0.0** (first MAJOR, the owner's call, built through unpublished internal 1.8.1 + 1.9.0) = the **Scanner** page is a live dashboard: one read-only ssh round trip per poll feeds cards for link/quality (USB NCM first, then AP), SoC + vendor dev-stat temperatures, the SQ52205 battery, fan duty/RPM, AP channel with local-whitelist state, uptime/userdata and a session activity log - no value is ever written back, control buttons (fan, Wi-Fi) render disabled until those modules arrive; plus 1.8.1's Settings > Diagnostics (one switch writes `[host] log` and every installed module's `verbose`, off by default), *Save report* (versions, inis, log tails) and the drawn GitHub mark + link in About, and the gpu_gate sibling-slot fix (its `siblingCapable` restored - see §13); six modules; **2.1.0** = the scanner page gains its two write modules, each one a documented CLI verb run through a second copy of the same exe: the Network card's **AP restart** / **Channels 36-48** (`--scanner-wifi restart|fix`) and **Smart Fan** (`--scanner-fan`), where the switch is the whole control surface - on runs a smooth memory-only loop in RAM (feed-forward line + PI trim on a filtered temperature, 20 PWM/s slew, a floor this fan can start from, an anti-stall rescue that restarts a fan it finds standing still), off leaves the vendor curve alone - plus **Calibrate fan**, which measures the fan that is actually fitted by repeated cold starts and leaves `KICK/MARG/FLOOR/RPM` in `/tmp/exstar_fan.cal` for the card's band to show as measured. Nothing on flash outside `/tmp`; a reboot restores the vendor curve. No duty sliders on the card, on purpose |
 
 Retired: **fps 1.0.0** (2026-11-27, with manager 1.7.1). Live-verified on
 2.0.0-45 and 2.1.0-10, it closes the 2.1.0-14 hub a few seconds into the scan
@@ -278,45 +278,89 @@ device itself (fan, home-network, live status, logs). Full research, the
 vendor command surface, the feature matrix and a live-verification
 checklist: [scanner-hub-module.md](research/scanner-hub-module.md).
 
-### 8. Fan control — quiet the scanner
+### 8. Fan control — quiet the scanner (Smart Fan)
 
-Status: **implemented CLI-side 2026-11-21** (`--scanner-fan
-status|apply|stop|restore|probe`), awaiting live tests on the device.
-The collaborator's recipe was recovered by decompiling his r6.1
-installer (class `FanBinary`): full pseudo-PID analysis in the private
-research artifacts. His modes patch the on-disk `app_tx2` (writable
-rootfs + reboot) — **not** our policy; ours is memory-only:
+Status: **implemented and tested on the device 2026-11-29** (manager 2.1.0,
+`--scanner-fan status|apply|stop|learn|restore|probe`). Every number below
+comes from the scanner on the cable; the measurement log is
+[fan-calibration-2026-11-29.md](research/fan-calibration-2026-11-29.md).
 
-- `shell` (default): PID loop as a /tmp shell script — reads
-  `thermal_zone0/temp`, writes `/dev/hwmon/pwm1`; works on every build,
-  `stop`/reboot = rollback.
-- `memhook`: the A64 in-process loop (hook + code cave) applied via
-  `/proc/<pid>/mem` only, gated by the exact factory profile (size + 7
-  anchor words + PT_LOAD coverage + writable-segment check), RAM
-  snapshot before writing, read-back verify + auto-rollback, `restore`
-  replays the snapshot. Refuses any build that does not match.
-- `probe`: read-only profile report for deriving gates on new firmware
-  (ELF layout, anchor window, candidate hook words, segment perms).
+The collaborator's recipe was recovered by decompiling his r6.1 installer
+(class `FanBinary`). His modes patch the on-disk `app_tx2` (writable rootfs +
+reboot) — **not** our policy; ours is memory-only: everything lives in `/tmp`
+and a reboot is the rollback.
 
-User docs: [scanner-fan-control.md](scanner-fan-control.md).
-Remaining before "tested": live run of `probe`, calibration of the
-temperature scale / reload register questions noted in the research
-artifact, then `apply` on the device; UI card comes after the CLI is
-verified (manager Scanner tab, card 10).
+- **The control law** (`--fan-curve pid`): a feed-forward line from
+  `--fan-start` to `--fan-full` in deci-degrees, PI trim around it (integral
+  authority capped at a fifth of the span, winding up only above the target),
+  derivative damping, a 4-tick EMA on the temperature, a 20 PWM/s slew limit
+  and a duty seeded from whatever the node holds, so attaching never moves
+  the fan in one step. Measured: 4 PWM per 200 ms tick up and down through
+  the whole range, against the vendor's steps of 25-77 PWM.
+- **Why the loop never stops writing**: `app_tx2` writes its own duty to
+  `/dev/hwmon/pwm1` about once a second and last writer wins. A duty on this
+  node is a request that has to be repeated; the loop corrects a vendor write
+  within one tick and the fan does not audibly move (the tachometer changes
+  less than 5 % in 200 ms).
+- **Why the floor is 72 and not 25**: starting this fan is a probability, not
+  a duty — measured from a standstill it turned at 36 PWM in one run and sat
+  still at 60 PWM in another. The old floor of 25 was below anything that
+  turns it, so the fan stopped; the loop kept asking for 25 because the SoC
+  was cool; the SoC heated until the ramp demanded ~100 and the fan started;
+  it cooled, the ramp fell back to 25, the fan stopped. That cycle is the
+  owner's "fan on, fan off, fan on", and no amount of smoothing fixes it —
+  the floor itself was the bug.
+- **The anti-stall rescue**: no rotation for 1 s → 0 duty for 0.5 s (a
+  stalled fan's own driver has to see the power taken away before it tries
+  again), then 200/255 written every 20 ms until the tachometer answers, back
+  to the control law through the slew. Rescues are counted in
+  `/tmp/exstar_fan.kicks` and the card turns its footer amber on a non-zero
+  count. Verified live: a fan held stopped against the loop for 1.6 s was
+  detected inside a second and brought back.
+- **`learn` (the card's Calibrate fan button)**: stops the fan, then measures
+  **every duty point as its own cold start** - the power is taken away, the
+  duty is re-asserted every 40 ms so the node really holds it against
+  `app_tx2`, and the point is judged on its last tachometer reading. That is
+  what the device demanded: a fan held at a duty it cannot start at stops
+  accepting duty (0 rpm at 66/255, then 0 rpm at 255/255, and it started again
+  once the power had been removed), so walking the duty upward measures the
+  lock, not the start. The bracket is narrowed by bisection, probed downward if
+  the sweep never saw a stall, and then candidate duties are **cold-started
+  until one starts the fan every time** - a single observation of a coin toss
+  would give too low a floor. Result left in `/tmp/exstar_fan.cal` (`KICK`,
+  `MARG`, `FLOOR`, `RPM`), which the card draws as a measured band and `apply`
+  uses as its floor; the point being held is left in
+  `/tmp/exstar_fan.cal.prog`, carried by telemetry as `FP=`, so the card shows
+  the measurement in progress rather than a silent window for three minutes. A
+  fan that ages or is replaced is measured, not assumed.
+- `memhook`: the A64 in-process loop (hook + code cave) via `/proc/<pid>/mem`
+  only, gated by the exact factory profile. The firmware on the bench
+  (311 552 B, sha256 `6ff8c9e5…`) is outside that profile, so the gate
+  refuses it and shell mode is what runs — by design, a refusal rather than a
+  guess.
+- `probe`: read-only profile report for deriving gates on new firmware.
+
+User docs: [scanner-fan-control.md](scanner-fan-control.md). The card is a
+**module switch, not a control panel**: on = our loop, off = vendor, plus
+read-outs and Calibrate fan. No duty sliders — a duty knob is how the fan got
+into trouble, and every parameter a retune needs is on the command line.
+Idle and a four-core load were both run on the device with the loop attached:
+no sample with the fan stopped, no step the ear can pick out.
 
 ### 8a. Scanner Wi-Fi visibility fix — `--scanner-wifi`
 
 Status: **implemented CLI-side 2026-11-20/21**. One-click repair of
 "phone does not see the scanner AP" (vendor regulatory table ships
 5.8 GHz channels for KZ/RU/CN while local phones may not scan there —
-real incident: AP on ch153). `status|fix|rollback`: idempotent
+real incident: AP on ch153). `status|restart|fix|rollback`: idempotent
 narrowing of the device's own country row (channels ≤ 64), mandatory
 factory backup under `%LOCALAPPDATA%\ExStarHubMods\scanner\`, AP
 restart through the vendor's own init script, verified afterwards.
 User docs: [scanner-wifi-channel-fix.md](scanner-wifi-channel-fix.md);
 standalone equivalent `tools\scanner-wifi-fix.ps1`. The user's device
 was fixed under a one-time approved exception; the tool keeps it
-repairable after firmware updates.
+repairable after firmware updates. Since **manager 2.1.0** the Network
+card exposes `restart` and `fix` as buttons behind a confirmation.
 
 ### 9. Home-network (STA) assistant + dashboard + log collector
 
@@ -325,8 +369,10 @@ verification in
 [scanner-data-surface-2026-11-28.md](research/scanner-data-surface-2026-11-28.md)
 §10) - the Scanner page now shows link/quality (USB NCM first, then AP),
 temperatures, battery, fan, AP channel and a session journal over one
-read-only ssh round trip; control (fan curve, Wi-Fi) is deliberately not
-part of it yet. The remaining parts of the card - STA assistant, log
+read-only ssh round trip. The **fan curve and Wi-Fi controls were added
+to the card in manager 2.1.0** (roadmap items 8/8a), each running the
+same CLI verb through a second copy of the exe - so the card and the
+terminal share one behaviour. The remaining parts of the card - STA assistant, log
 collector - are **no code**. Key facts (details in
 [scanner-hub-module.md](research/scanner-hub-module.md)):
 
@@ -1079,6 +1125,90 @@ release carries `ExStarModManager_2.0.0.exe` and `HOWTO-INSTALL.txt`, and both
 were downloaded back and hashed against the release-notes table before this
 line was written (exe `bd5f25db..c73dbc9`, HOWTO `5b9e81b7..0b15f737`) - the
 hashes in the release notes are the hashes of the artifacts.
+
+## Batch "scanner control cards" (2026-11-29) - manager 2.1.0, built and passed on the device
+
+The two controls the 2.0.0 dashboard left disabled now work: the Smart Fan
+card drives the fan and the Network card drives the AP, each wired to the
+documented CLI rather than a second, divergent code path.
+
+* **One truth per verb.** Every control on the page - the fan switch, the
+  Calibrate button, both AP buttons - spawns a second copy of this same exe
+  with the exact `--scanner-fan` / `--scanner-wifi` arguments and reads its
+  stdout back through an anonymous pipe. The GUI can therefore never claim
+  something the command line would not do; the child writes its own
+  pid-named askpass file, so the read-only poll thread is never disturbed.
+* **The fan card was designed twice in one day, and the device decided.**
+  The first shape was a control panel: AUTO / FIXED / OFF pills and DUTY /
+  START / FULL sliders. It was built, driven through a fake-telemetry test
+  build, and then measured against - and measurement removed it. The fan
+  turned out to have no safe duty for a human to pick: it starts at a
+  probability, not at a duty (see
+  [fan-calibration-2026-11-29.md](research/fan-calibration-2026-11-29.md)),
+  so a knob is exactly how the old `--fan-min 25` produced the "fan on, fan
+  off" complaint the owner hears. The card is now a **module switch plus a
+  read-out**: on runs the loop, off leaves the vendor curve alone, and the
+  one action is Calibrate fan. Every parameter stayed on the command line,
+  where a retune is a documented call rather than a slider position.
+* **Control law.** `--fan-curve pid` is a feed-forward line between
+  `--fan-start` and `--fan-full` in deci-degrees with PI trim, derivative
+  damping, a 4-tick EMA on the temperature and a 20 PWM/s slew limit, seeded
+  from the duty already on the node so attaching never moves the fan. The
+  loop records `MODE HOLD MAX DUTY` in `/tmp/exstar_fan.mode`, and
+  `SCAN_TELE_CMD` echoes `FL=` (our loop attached?) and `FM=` (that line),
+  so the card shows the policy actually running - from this GUI, the CLI or
+  another PC. `auto|fixed|off` remain for hand-tuning; `stop` removes the
+  mode file.
+* **The loop keeps the node, and rescues the fan.** `app_tx2` re-writes its
+  own duty to `/dev/hwmon/pwm1` about once a second (last writer wins), so
+  the loop writes every 200 ms instead of once. On top of the control law it
+  watches the tachometer: no rotation for a second is a stall, and the
+  rescue is 0 for half a second and then a strong duty re-asserted every
+  20 ms (at 250 ms a stopped fan was measured not starting even at 255/255),
+  returning through the slew. Rescues count in `/tmp/exstar_fan.kicks` and
+  turn the card's footer amber.
+* **`learn` / Calibrate fan.** Stops the fan and measures every duty point as
+  its own cold start - bracket by bisection, probed downward if the sweep never
+  saw a stall - then cold-starts candidate duties until one of them starts the
+  fan every time, and leaves `KICK/MARG/FLOOR/RPM` in `/tmp/exstar_fan.cal`.
+  The card's band and the loop's floor come from those numbers and are marked
+  "measured"; until a machine is measured they come from the compiled constants
+  and say so. The point being held is exported in
+  `/tmp/exstar_fan.cal.prog`/`FP=` and shown in the card's band line, because
+  the measurement runs about three minutes.
+* **Safety held.** Polling is still strictly read-only; writes are the fan
+  and Wi-Fi verbs, one action at a time, each behind a named confirmation
+  (the AP buttons warn about the ~15 s Wi-Fi blip). RAM-only everywhere,
+  reboot-restores, SSID/psk/serial never shown or logged, and no AP on/off
+  switch by design (switching the AP off over the AP is unrecoverable in one
+  click). Nothing fan-related is stored in the manager ini any more: the
+  device's `/tmp/exstar_fan.{mode,state,cal,kicks}` are the only record, so
+  two PCs cannot disagree and a reboot cannot leave a stale wish behind.
+* **The tall-row layout**: the fan row grew to hold its band and button and
+  the Thermal map now spreads its five rows to fill the height; the grid
+  scrolls under its section label and stale hit-rectangles are cleared each
+  frame so a click is always the pixel just drawn.
+* **Live pass on the scanner (2026-11-29, USB NCM).** Idle plus a four-core
+  load plus cooldown, 750 samples at 100 ms with the loop attached: zero
+  samples with the fan stopped, the duty ramping 4 PWM per tick in both
+  directions, and the only jumps in the trace are the vendor's own writes
+  landing between two of our ticks. A fan held stopped against the loop for
+  1.6 s was detected inside a second and restarted by the rescue.
+  `--scanner-fan learn` ran end to end several times and each time the device
+  corrected the test: the first version wrote each sweep point once, so the
+  vendor overwrote it and the "measured curve" was the vendor's - points are
+  now re-asserted every 40 ms and judged on their last reading; the next
+  version walked the duty upward, so a point reached through a motor the
+  previous point had locked read 0 rpm even at 255/255 - every point is a cold
+  start now, and a sweep that sees no stall probes down instead of
+  extrapolating. Confirmed floors across the corrected runs: 44, 47 and
+  58/255, all below the compiled 72, which is what a machine that has never
+  been measured runs on. The point being held was read off the device mid-run
+  through the new `FP=` telemetry field.
+
+**Manager 2.1.0** (MINOR: a new user-facing capability) - built, and the
+live-device pass (fan module, calibration, stall rescue, AP restart, channel
+fix rollback) is done; the tag is the owner's call.
 
 ## Open regressions
 

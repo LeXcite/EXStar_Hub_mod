@@ -31,11 +31,18 @@ Either of the two identical tools (same procedure, same safeguards):
 
 ```
 ExStarModManager.exe --scanner-wifi status    # read-only check
+ExStarModManager.exe --scanner-wifi restart   # bounce the AP, table untouched
 ExStarModManager.exe --scanner-wifi fix       # one-click repair
 ExStarModManager.exe --scanner-wifi rollback  # back to factory state
 
 tools\scanner-wifi-fix.ps1 -Mode status|fix|rollback   (standalone)
 ```
+
+`restart` writes nothing: it runs the vendor's own `S99softap.sh`
+stop/start detached (the same step `fix` uses at the end) and reports the
+channel the AP came back on. It is the verb behind the Network card's
+"AP restart" button - handy when the AP has drifted or a phone is stuck on
+a stale lease, with no reason to touch the regulatory table.
 
 What `fix` does, in order:
 
@@ -82,3 +89,17 @@ The fix only **narrows** the scanner's channels to the block that the
 local regulation allows client devices to use; it does not unlock any
 band and does not change transmit power settings or other devices'
 behaviour.
+
+## The Scanner page buttons
+
+The Network card on the Scanner page offers both verbs as buttons
+("AP restart", "Channels 36-48"), each behind a confirmation that names
+the ~15 s Wi-Fi blip. They call the exact `--scanner-wifi restart` /
+`fix` commands above, so the card can never disagree with the terminal.
+
+There is deliberately **no AP on/off switch**: switching the access point
+off over the access point is unrecoverable in one click (you lose the
+link you are clicking through, and only the vendor's own menu can bring
+it back). "Restart" and the reversible channel narrowing are the whole
+point of the card; turning the AP off is left where it belongs - on the
+device itself.

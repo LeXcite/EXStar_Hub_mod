@@ -116,17 +116,30 @@ host and all modules are embedded as resources):
 * **Scanner dashboard** (since 2.0.0): the Scanner page shows the scanner
   live - a KPI row (link quality with transport and ping, SoC temperature,
   battery) above six cards: *Thermal map* (SoC, girder and the snr sensors),
-  *Cooling* (fan rpm / duty / mode), *Battery* (SQ52205 gauge: charge,
-  voltage, current), *Network* (Wi-Fi AP state, channel with local-whitelist
-  check, link quality), *Device* (firmware, uptime, userdata, vendor pid)
-  and *Activity* (a session journal of link and state transitions). One
-  read-only ssh round trip per poll feeds everything: USB NCM
-  (`192.168.40.3`) is tried first, then the access point
-  (`192.168.42.3`), and the last good transport is tried first after that;
-  polling runs only while the page is visible and backs off after failures.
-  **Nothing is ever written to the scanner** - the fan and Wi-Fi control
-  modules come separately, so their buttons render disabled until they
-  arrive. Every displayed value has a provenance record in
+  *Smart Fan* (fan rpm / duty / mode and, since 2.1.0, **live control as a
+  module**: the switch is the whole control surface - on runs our smooth
+  loop in RAM, off leaves the vendor curve alone - plus a **Calibrate fan**
+  button that measures the fan actually fitted and derives the anti-stall
+  floor from it, and the fan's own measured start band (where it stops turning,
+  how far above that a cold start is a coin toss, the floor the loop will not
+  go under); no sliders, on purpose), *Battery* (SQ52205 gauge: charge,
+  voltage, current), *Network*
+  (Wi-Fi AP state, channel with local-whitelist check, link quality, and
+  since 2.1.0 **AP restart** and **Channels 36-48** buttons), *Device*
+  (firmware, uptime, userdata, vendor pid) and *Activity* (a session
+  journal of link, state and control transitions). One read-only ssh
+  round trip per poll feeds everything: USB NCM (`192.168.40.3`) is tried
+  first, then the access point (`192.168.42.3`), and the last good
+  transport is tried first after that; polling runs only while the page is
+  visible and backs off after failures.
+  **Polling never writes anything.** The two write controls each run a
+  documented `--scanner-*` command in a second copy of the same exe (so
+  the card and the terminal can never disagree), one action at a time,
+  behind a confirmation, and every RAM-only override reverts on reboot;
+  the card has no AP on/off switch on purpose (see
+  [scanner-wifi-channel-fix.md](docs/scanner-wifi-channel-fix.md)). SSIDs,
+  passwords and serial numbers are never shown or logged. Every displayed
+  value has a provenance record in
   [scanner-data-surface-2026-11-28.md](docs/research/scanner-data-surface-2026-11-28.md);
   the layout follows the approved mockup kept at
   [`scanner_ui_mockup.html`](scanner_ui_mockup.html).
@@ -151,9 +164,30 @@ ExStarModManager.exe --install --modules marker_quality[,id2] [--app "D:\...\EXS
 ExStarModManager.exe --remove  --modules id1,id2
 ExStarModManager.exe --restore
 ExStarModManager.exe --zoom 1.5        # GUI only: force UI scale 1.0..4.0
-ExStarModManager.exe --scanner-wifi  status|fix|rollback [--scanner-ip 192.168.42.3] [--scanner-channels 36,40,44,48] [--scanner-pass ...]
-ExStarModManager.exe --scanner-fan   status|apply|stop|restore|probe [--scanner-ip ...]
+ExStarModManager.exe --scanner-wifi  status|restart|fix|rollback [--scanner-ip 192.168.42.3] [--scanner-channels 36,40,44,48] [--scanner-pass ...]
+ExStarModManager.exe --scanner-fan   status|apply|stop|learn|restore|probe [--scanner-ip ...]
+ExStarModManager.exe --scanner-fan   apply [--fan-curve pid|auto|fixed|off] [--fan-start 44] [--fan-full 47] [--fan-min 72]
+ExStarModManager.exe --scanner-fan   learn [--fan-cal-apply keep|no|yes] [--fan-cal-confirm 3]
 ```
+
+`--fan-curve pid` (what the Smart Fan switch runs) holds `--fan-start` with a
+feed-forward line plus PI trim, a filtered temperature and a 20 PWM/s slew
+limit, and never asks for less than `--fan-min`; `auto`, `fixed` and `off` are
+the plain shapes for hand-tuning. What is running lives on the device
+(`/tmp/exstar_fan.mode`) and is shown back on the card.
+
+`--scanner-fan learn` measures the fan that is fitted: it stops the fan, then
+starts it again from a standstill at duty after duty to bracket where it begins
+to turn, and cold-starts candidate duties until one of them starts it every
+time - because this fan's start duty is a probability and not a number, and a
+fan *held* at a duty it cannot start at stops accepting duty at all (measured:
+0 rpm at 66/255, then 0 rpm at 255/255, starting again once the power had been
+taken away). So every point is its own cold start, which costs a coast-down per
+point: about three minutes with the defaults. The card shows the point being
+held while it runs. The result (`KICK`, `MARG`, `FLOOR`, `RPM`) is left in
+`/tmp/exstar_fan.cal`, the card's band shows it as *measured*, and the loop's
+floor and anti-stall rescue are derived from it. Nothing here touches flash: a
+reboot restores the vendor curve and clears the record.
 
 Everything the manager places is recorded in `<app>\exstar_mods.state`, so
 *restore stock* deletes exactly its own files - and never touches a foreign

@@ -24,7 +24,7 @@
     KPI2 THERMAL·CORE   <- ZCPUTEMP (+ ZGIRDERTEMP, ZSENSOR*TEMP in subline)
     KPI3 POWER (shimmer)<- battery pct (hub deviceExtraInfo) + ZBATTERYVTG/CUR
     card Thermal map    <- ZCPUTEMP ZGIRDERTEMP ZSENSOR0/1MONOTEMP ZSENSORCOLORTEMP
-    card Cooling        <- /dev/hwmon fan1_input pwm1 (SSH) + FANBLOCKED, RWFanSpeed
+    card Smart Fan      <- /dev/hwmon fan1_input pwm1 + /tmp/exstar_fan.{mode,cal,cal.prog,kicks}
     card Battery        <- ZBATTERYVTG/CUR/STATUS, ZCHGSTATUS, BATTERYGAUGESTATUS
     card Network·AP     <- WIFICHANNEL, WIFIQUALITY, SEGIP1..4, RWAPControl, APReboot
     card Device         <- programVersion, uptime, df eMMC, WORKMODE, ZUSBTYPE/
@@ -364,26 +364,35 @@ input[type=range]:disabled{opacity:.4; cursor:default}
     <div class="card on" id="cFan">
       <div class="stripe"></div>
       <div class="chead">
-        <span class="ctitle">Cooling</span><span class="vchip">ssh · rw</span>
+        <span class="ctitle">Smart Fan</span><span class="vchip">ssh · rw</span>
         <span class="spacer"></span>
         <span class="state">ON</span>
         <div class="sw on" id="fanSw"><i></i></div>
       </div>
-      <div class="cdesc">Vendor cooling loop (kernel thermal + app_tx2) · RAM override · rollback = reboot.</div>
+      <div class="cdesc">On = our loop in RAM · off = the vendor curve · rollback = reboot.</div>
       <div class="batt" style="margin-bottom:2px">
-        <div><div class="bv" id="rpmVal">5 715</div><div class="bu">RPM · fan1_input</div></div>
-        <div><div class="bv" id="dutyVal">40<small> %</small></div><div class="bu">duty · pwm1 (102/255)</div></div>
-        <div><div class="bv" id="fanModeTxt" style="font-size:15px;padding-bottom:4px">auto (PID)</div><div class="bu">mode</div></div>
+        <div><div class="bv" id="rpmVal">3 820</div><div class="bu">RPM · fan1_input</div></div>
+        <div><div class="bv" id="dutyVal">28<small> %</small></div><div class="bu" id="dutyUnit">duty · pwm1 (72/255)</div></div>
+        <div><div class="bv" id="fanModeTxt" style="font-size:15px;padding-bottom:4px">our loop (pid)</div><div class="bu">mode</div></div>
       </div>
-      <div class="pills" id="fanPills">
-        <span class="pill sel" data-m="auto">AUTO</span>
-        <span class="pill" data-m="fixed">FIXED</span>
-        <span class="pill" data-m="off">OFF</span>
+      <!-- PARITY NOTE: the shipped card is read-only below the read-out. What
+           it draws is this fan's own band out of /tmp/exstar_fan.cal: where it
+           stops turning, how far above that a cold start is a coin toss, and
+           the floor the loop will not ask to go under. There are no sliders on
+           purpose - a duty knob is what put this fan into its on/off cycle,
+           and every knob lives on the documented command line instead. -->
+      <div style="position:relative;height:5px;border-radius:3px;background:#333;margin-top:16px">
+        <i id="fanFill" style="position:absolute;left:0;top:0;bottom:0;width:28%;border-radius:3px;background:var(--grad)"></i>
+        <b id="fanDead" style="position:absolute;left:0;top:0;bottom:0;width:15%;border-radius:3px 0 0 3px;background:rgba(255,122,122,.5)"></b>
+        <b id="fanMarg" style="position:absolute;top:0;bottom:0;background:rgba(242,197,94,.45)"></b>
+        <u id="fanTick" style="position:absolute;top:-3px;bottom:-3px;width:2px;background:var(--acc)"></u>
       </div>
-      <div class="srow" id="rowDuty"><span class="cap">DUTY</span><span class="rail"><input type="range" id="dutySl" min="10" max="100" value="40" disabled></span><span class="val" id="dutyOut">40 %</span></div>
-      <div class="srow" id="rowStart"><span class="cap">START</span><span class="rail"><input type="range" id="startSl" min="35" max="60" value="44"></span><span class="val" id="startOut">44 °C</span></div>
-      <div class="srow" id="rowFull"><span class="cap">FULL</span><span class="rail"><input type="range" id="fullSl" min="55" max="80" value="47"></span><span class="val" id="fullOut">47 °C</span></div>
-      <div class="alert" id="fanAlert"><span class="dot"></span><span><b>FANBLOCKED</b> — stall reported by the device, control suspended</span></div>
+      <div class="micro" id="fanBand" style="margin-top:9px">0 · no rotation below 38 · marginal to 61 · floor 72 · 255 · measured</div>
+      <div class="kv"><b>hold</b><span id="fanHold">44.0 °C</span></div>
+      <div class="kv"><b>max at</b><span id="fanMaxT">47.0 °C</span></div>
+      <div class="kv"><b>stall rescues</b><span id="fanKicks">0 · since boot</span></div>
+      <div style="margin-top:13px"><button class="btn" id="btnCal">Calibrate fan</button></div>
+      <div class="alert" id="fanAlert"><span class="dot"></span><span><b>FANBLOCKED</b> — no RPM at a high duty: stop and check</span></div>
     </div>
 
     <!-- ============ BATTERY ============ -->
@@ -405,6 +414,11 @@ input[type=range]:disabled{opacity:.4; cursor:default}
     </div>
 
     <!-- ============ NETWORK ============ -->
+    <!-- PARITY NOTE: the manager ships this card WITHOUT the header
+         on/off switch below. Turning the AP off over the AP link drops
+         the very connection the click travels on, unrecoverable in one
+         click; the shipped card keeps "AP restart" and the reversible
+         "Channels 36-48" only. See docs/scanner-wifi-channel-fix.md. -->
     <div class="card on" id="cNet">
       <div class="stripe"></div>
       <div class="chead">
@@ -491,7 +505,8 @@ const S = {
   link:88, transport:"usb",
   t:{soc:36.0, girder:31.0, m1:36.0, m2:38.0, col:0},
   trip:{soc:36.0, girder:31.0, m1:36.0, m2:38.0, col:0},
-  fan:{ctl:true, mode:"auto", duty:40, rpm:5715, start:44, full:47, blocked:false},
+  fan:{ctl:true, rpm:3820, duty:28, floor:72/2.55, kick:38, marg:61,
+       holdC:44.0, fullC:47.0, kicks:0, measured:true, blocked:false, prog:""},   /* FP= while a calibration holds a point */
   bat:{pct:89, v:4.092, a:-1.24, gauge:true},
   net:{ap:true, ch:40, q:88, restarting:false},
   dev:{up:192*60, fe:0},
@@ -525,32 +540,46 @@ J("ssh read-only channel up · app_tx2 sha256 6ff8c9e5… (gate match)");
 J("telemetry: vendor dev-stat 60 s + sysfs poll 1 s · AP ch40/80 MHz (chanlist 36–48)");
 J("kernel cooling: power_allocator 905 mW · trips 75/85/115 °C · fan bound cdev0","ok");
 
-/* sliders helper */
-function slFill(el){ el.style.setProperty("--w", ((el.value-el.min)/(el.max-el.min)*100)+"%"); }
-["dutySl","startSl","fullSl"].forEach(id=>{
-  const el=$(id); slFill(el);
-  el.addEventListener("input",()=>slFill(el));
-  el.addEventListener("change",()=>{
-    if(id==="dutySl"){ S.fan.duty=+el.value; J(`RWFanSpeed → ${el.value}% (read-back pending)`,"acc"); }
-    if(id==="startSl"){ S.fan.start=+el.value; if(S.fan.full<=S.fan.start){S.fan.full=S.fan.start+5; $("fullSl").value=S.fan.full; slFill($("fullSl"));} J(`threshold start → ${el.value} °C`,"acc"); }
-    if(id==="fullSl"){ S.fan.full=+el.value; if(S.fan.start>=S.fan.full){S.fan.start=S.fan.full-5; $("startSl").value=S.fan.start; slFill($("startSl"));} J(`threshold full → ${el.value} °C`,"acc"); }
-    out();
-  });
-});
+/* Smart Fan: one switch and one action. Everything below the read-out is
+   reported, not set: the band is this fan's own measurement, and a duty knob
+   is exactly what put this fan into its on/off cycle.
 
-/* fan mode pills */
-$("fanPills").addEventListener("click",e=>{
-  const p=e.target.closest(".pill"); if(!p) return;
-  S.fan.mode=p.dataset.m;
-  [...$("fanPills").children].forEach(x=>x.classList.toggle("sel",x===p));
-  const auto=S.fan.mode==="auto", off=S.fan.mode==="off";
-  $("dutySl").disabled = !(!auto && !off);
-  $("rowDuty").classList.toggle("dim", auto||off);
-  $("rowStart").classList.toggle("dim", !auto);
-  $("rowFull").classList.toggle("dim", !auto);
-  $("fanModeTxt").textContent = off?"off (hold)":(auto?"auto (PID)":"fixed duty");
-  if(off) J("fan mode OFF — duty forced to minimum (vendor floor 10%)","warn");
-  else J(`fan mode → ${p.dataset.m.toUpperCase()}`,"acc");
+   The measurement is minutes long, so it is shown while it runs. On the
+   device each point being held is left in /tmp/exstar_fan.cal.prog, the poll
+   telemetry carries it as FP=, and the card's band line becomes the point.
+   Every phase here is a cold start: a fan held at a duty it cannot start at
+   stops accepting duty at all, so the test takes the power away first. */
+$("btnCal").addEventListener("click",()=>{
+  const b=$("btnCal");
+  b.disabled=true; b.textContent="measuring…";
+  J("Calibrate fan · stops the fan and starts it again from a standstill at duty"
+    + " after duty, and repeats the duties where a start is still a coin toss"
+    + " until one of them works every time · minutes of coast-downs","acc");
+  const pts=[
+    ["coarse 36 490",36],["coarse 60 2546",60],["coarse 84 4486",84],
+    ["coarse 108 6159",108],["coarse 132 7596",132],
+    ["refine 48 1539",48],["refine 42 1154",42],["refine 39 0",39],
+    ["trial 50 1900",50],["trial 50 2010",50],["trial 50 1980",50]];
+  let i=0;
+  const tick=setInterval(()=>{
+    if(i<pts.length){
+      const p=pts[i++];
+      S.fan.prog=p[0];                       /* exactly what FP= carries */
+      S.fan.duty=p[1]*100/255;
+      S.fan.rpm=Math.max(0,+p[0].split(" ")[2]);   /* the rpm in that same string */
+      out();
+      return;
+    }
+    clearInterval(tick);
+    S.fan.prog="";
+    S.fan.kick=41; S.fan.marg=50; S.fan.floor=58/2.55;   /* kept in %, drawn in PWM */
+    S.fan.measured=true;
+    b.disabled=false; b.textContent="Calibrate fan";
+    J("measured · no rotation below 41/255 · a cold start up to 50/255 is this"
+      + " fan's coin toss · floor 58/255 survived three cold starts at 2 413 rpm"
+      + " → /tmp/exstar_fan.cal","ok");
+    out();
+  },620);
 });
 
 /* switches */
@@ -564,7 +593,9 @@ toggleSwitch($("fanSw"),on=>{
   S.fan.ctl=on;
   $("cFan").classList.toggle("on",on);
   $("cFan").querySelector(".state").textContent=on?"ON":"OFF";
-  J(on?"fan control attached (RAM, rollback = reboot)":"fan control detached — vendor curve restored", on?"ok":"warn");
+  J(on?("Smart Fan on — our loop holds "+S.fan.holdC.toFixed(1)+" °C above "
+        +Math.round(S.fan.floor*2.55)+"/255 in RAM, reboot restores the vendor curve")
+      :"Smart Fan off — the vendor curve owns the fan again", on?"ok":"warn");
 });
 toggleSwitch($("apSw"),on=>{
   S.net.ap=on;
@@ -633,13 +664,41 @@ function out(){
   $("thrmNote").textContent = tmax<60 ? "all sensors nominal · trips not reached"
     : (tmax<70 ? "WARN band — approaching vendor trip (60 °C)" : "over trip — device thermal-limiting");
 
-  /* fan */
-  $("rpmVal").textContent = nf(Math.round(S.fan.rpm));
-  $("dutyVal").innerHTML = Math.round(S.fan.duty)+"<small> %</small>";
-  $("dutyOut").textContent = Math.round($("dutySl").value)+" %";
-  $("startOut").textContent = $("startSl").value+" °C";
-  $("fullOut").textContent = $("fullSl").value+" °C";
-  $("fanAlert").classList.toggle("show",S.fan.blocked);
+  /* fan: read-out + the fan's own measured band (0..255) */
+  {
+    const f=S.fan, p=f.duty*255/100, fl=f.floor*255/100;
+    $("rpmVal").textContent = nf(Math.round(f.rpm));
+    $("dutyVal").innerHTML = Math.round(f.duty)+"<small> %</small>";
+    $("dutyUnit").textContent = "duty · pwm1 ("+Math.round(p)+"/255)";
+    $("fanModeTxt").textContent = f.ctl?"our loop (pid)":"vendor curve";
+    $("fanFill").style.width = clamp(p/255*100,0,100)+"%";
+    $("fanDead").style.width = f.kick/255*100+"%";
+    $("fanMarg").style.left = f.kick/255*100+"%";
+    $("fanMarg").style.width = Math.max(0,f.marg-f.kick)/255*100+"%";
+    $("fanTick").style.left = fl/255*100+"%";
+    const bandEl=$("fanBand");
+    if(f.prog){
+      /* live measurement: "coarse 48 1539" off the device, worded the way
+         the card words it - the duty held and the last tachometer read of it */
+      const [ph,du,rp]=f.prog.split(" ");
+      const what = ph==="trial" ? "confirming the floor"
+                 : ph==="refine" ? "narrowing the start"
+                 : ph==="below" ? "probing downward" : "sweeping duties";
+      bandEl.textContent = what+" · holding "+du+"/255 · "
+        + (/^[0-9]+$/.test(rp) ? "last "+rp+" rpm" : "no reading");
+      bandEl.style.color = "var(--acc)";
+    } else {
+      bandEl.textContent = "0 · no rotation below "+f.kick+" · marginal to "
+        +f.marg+" · floor "+Math.round(fl)+" · 255 · "
+        +(f.measured?"measured":"assumed");
+      bandEl.style.color = "";
+    }
+    $("fanHold").textContent = f.holdC.toFixed(1)+" °C";
+    $("fanMaxT").textContent = f.fullC.toFixed(1)+" °C";
+    $("fanKicks").textContent = f.kicks+" · since boot";
+    $("fanKicks").style.color = f.kicks>0?"var(--warn)":"var(--t1)";
+    $("fanAlert").classList.toggle("show",f.blocked);
+  }
 
   /* battery */
   $("batVal").innerHTML = Math.round(S.bat.pct)+"<small> %</small>";
@@ -670,15 +729,18 @@ setInterval(()=>{
     S.t[k] = clamp(S.t[k] + rnd(-0.35,0.35) + (base[k]-S.t[k])*0.03, 25, 85);
     S.trip[k] = Math.max(S.trip[k], S.t[k]);
   }
-  /* fan physics-ish */
+  /* fan: on = our loop (a slew-limited ramp that never asks for less than
+     the fan's measured floor, and that kicks a fan it finds standing still);
+     off = the vendor curve, which moves in whole steps */
   const f=S.fan;
-  if(f.blocked){ f.rpm = Math.max(0, f.rpm*0.55); }
-  else if(!f.ctl){ f.rpm = 3000 + S.t.soc*55 + rnd(-40,40); f.duty = clamp(10+(S.t.soc-33)*4,10,100); }
-  else if(f.mode==="off"){ f.rpm = Math.max(0, f.rpm*0.6); f.duty=10; }
-  else if(f.mode==="fixed"){ f.duty=+$("dutySl").value; f.rpm = 2100 + f.duty*90 + rnd(-50,50); }
-  else { /* PID toward start */
-    const err=S.t.soc-f.start;
-    f.duty = clamp(f.duty + err*0.9 + rnd(-0.6,0.6), 12, 100);
+  if (f.blocked) f.rpm = Math.max(0, f.rpm*0.55);
+  else {
+    const tgt = f.ctl ? clamp(28 + (S.t.soc-36)*13, f.floor, 100)
+                      : clamp(40 + Math.round(Math.max(0, S.t.soc-40))*12, 40, 100);
+    f.duty = clamp(f.duty + (f.ctl ? clamp(tgt-f.duty,-1.5,1.5)
+                                   : clamp(tgt-f.duty,-8,25)),
+                   f.ctl ? f.floor : 40, 100);
+    if (f.ctl && f.rpm < 120 && f.duty*255/100 < f.kick) { f.duty = 78; f.kicks++; }
     f.rpm = 2100 + f.duty*90 + rnd(-50,50);
   }
   /* battery slow drain (single-cell Li-ion 3.3–4.2 V) */
