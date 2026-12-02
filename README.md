@@ -1,14 +1,54 @@
 # EXStar Hub Mods
 
-A small, dependency-free mod framework for **EXStar Hub** (Windows x64):
-a `winmm.dll` proxy bootstraps a module host, and modules - plain C DLLs
-dropped into a `modules\` folder - extend or change the application's
-behavior at runtime. The vendor binaries are never modified; uninstall is
-deleting a few files.
+A small, dependency-free mod framework for **EXStar Hub** (Windows x64) and
+its scanner: a `winmm.dll` proxy bootstraps a module host, and modules -
+plain C DLLs dropped into a `modules\` folder - extend or change the
+application's behavior at runtime. The Mod Manager is one file that installs,
+tunes and removes them, and drives the scanner itself over ssh.
+
+On the PC nothing of the vendor is modified: every change lives in process
+memory, and uninstall is deleting a few files. On the scanner one vendor
+binary can change - **Silent Fan** redirects a single instruction word of the
+vendor's fan control law inside `app_tx2`, behind a byte-exact sha-256 gate,
+with the factory image kept beside it and `unpatch` reversing under the same
+gate. Nothing else on the device is patched, and no vendor file is deleted:
+[docs/scanner-fan-control.md](docs/scanner-fan-control.md).
 
 > ⚠️ Unofficial research project. "EXStar Hub" and all related marks belong
 > to their owner. Use at your own risk; intended for interoperability
 > research and personal customization.
+
+**Current release: [v2.1.0](https://github.com/LeXcite/EXStar_Hub_mod/releases/tag/v2.1.0)** -
+`ExStarModManager_2.1.0.exe`, one file, no installer. Install guide:
+[`release/HOWTO-INSTALL.txt`](release/HOWTO-INSTALL.txt).
+
+## Scanner
+
+The scanner is reached over ssh - USB (`192.168.40.3`) first, then the access
+point (`192.168.42.3`), with the vendor's own factory account.
+
+* **The Scanner page is a live dashboard, and polling never writes anything:**
+  one read-only ssh round trip per poll feeds link quality and transport, SoC
+  and girder temperatures, the battery, fan rpm and duty, the AP channel,
+  uptime and a session journal. Every displayed number has a written-down
+  provenance
+  ([scanner-data-surface-2026-11-28.md](docs/research/scanner-data-surface-2026-11-28.md)).
+* **Silent Fan is a module, not a control panel:** one switch and read-outs.
+  ON rescales the vendor's own compiled control law down to a quiet idle duty
+  and arms it in the running `app_tx2`, so the fan stays under exactly one
+  writer running factory code - and it is proved over every duty that the fan
+  is never louder than the vendor at any temperature and still reaches 100 %
+  where the stock law does. OFF is the stock machine.
+* **The quiet survives a reboot with no PC on the cable.** Measured on the
+  device 2026-12-02: the boot launcher runs 14 s into boot, re-arms 1 s after
+  `app_tx2` appears, and eases 58 % down to 25 % (`pwm1` 63, 2 665 rpm).
+* **Network card:** AP restart, and Channels 36-48, which makes the access
+  point visible to locally sold phones
+  ([scanner-wifi-channel-fix.md](docs/scanner-wifi-channel-fix.md)).
+* **Nothing guesses.** The fan tools accept one exact `app_tx2` sha-256 and
+  refuse every other build rather than adapting to it; a boot that finds two
+  owners of the duty node starts neither; every RAM-only state is rolled back
+  by a reboot. [What has not been verified](docs/scanner-fan-control.md).
 
 ## Modules
 
@@ -117,11 +157,8 @@ host and all modules are embedded as resources):
   live - a KPI row (link quality with transport and ping, SoC temperature,
   battery) above six cards: *Thermal map* (SoC, girder and the snr sensors),
   *Silent Fan* (fan rpm, the duty that holds it, whoever physically owns the
-  node, and - since 2.1.0 - **control as a module** whose switch is the whole
-  control surface: ON scales the vendor's own control law down to a quiet idle
-  duty and arms it in the running app, OFF is the stock machine, and a patched
-  scanner re-arms itself at boot with no PC on the cable; see
-  [scanner-fan-control.md](docs/scanner-fan-control.md)), *Battery* (SQ52205 gauge: charge,
+  node, and since 2.1.0 the module switch described under
+  [Scanner](#scanner)), *Battery* (SQ52205 gauge: charge,
   voltage, current), *Network*
   (Wi-Fi AP state, channel with local-whitelist check, link quality, and
   since 2.1.0 **AP restart** and **Channels 36-48** buttons), *Device*
@@ -300,9 +337,17 @@ Reverse-engineering protocols behind the features
   the 2.1.0-10 migration record (zero code changes, one deploy-hygiene
   lesson);
 * [scanner-data-surface-2026-11-28.md](docs/research/scanner-data-surface-2026-11-28.md)
-  — the scanner's read-only telemetry surface behind the manager's live
+  - the scanner's read-only telemetry surface behind the manager's live
   dashboard (kernel nodes, vendor log keys, wifi_control state, thermal
-  trips) and its full live verification.
+  trips) and its full live verification;
+* [scanner-fan-control.md](docs/scanner-fan-control.md) - the scanner's fan:
+  the vendor's compiled control law, the one-word redirect that keeps the
+  vendor as the single writer instead of racing it, the boot chain that holds
+  the quiet across a reboot, the sha gate, and every number measured on the
+  device;
+* [scanner-wifi-channel-fix.md](docs/scanner-wifi-channel-fix.md) - the
+  access point's 5 GHz channel table, and why a phone can see every network
+  but this one.
 
 What is shipped, what is still open, and what was deliberately rejected:
 [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -311,6 +356,11 @@ What is shipped, what is still open, and what was deliberately rejected:
 
 * Windows x64, EXStar Hub 2.x (file stamp 3.1.x - see the compatibility
   table below);
+* for the scanner page and the `--scanner-*` commands: the scanner on the
+  same machine (USB network, `192.168.40.3`) or on the same LAN
+  (`192.168.42.3`), and the Windows optional feature **OpenSSH Client**
+  (`Settings > System > Optional features`). No third-party ssh client, no
+  Python, no driver;
 * build: Visual Studio 2022 Build Tools, "Desktop development with C++".
 
 ## Build
@@ -363,8 +413,17 @@ Copy-Item '<repo>\config\modules.ini' $dst
 ### Uninstall
 
 Delete `winmm.dll`, `winmm_real.dll`, `ExStarRec.dll`, `modules.ini` and
-the `modules\` folder from the application directory. Nothing else was
-touched.
+the `modules\` folder from the application directory. Nothing else on the PC
+was touched.
+
+The scanner is a separate machine and keeps what it was given. If the Silent
+Fan module was ever ON, disarm and restore it before deleting the manager -
+`--scanner-fan disarm`, then `--scanner-fan unpatch`, then
+`--scanner-fan persist-off` - otherwise the scanner goes on re-arming the
+patched `app_tx2` at its own boot. `--scanner-fan purge` takes back a loop
+installed by `install`, calibration included, and
+`--scanner-fan persist-status` prints what the next boot will do in the
+scanner's own words.
 
 ## Configuration
 
@@ -413,6 +472,22 @@ file stamp is what compatibility actually follows.
 | 2.0.0-45 | 3.1.49 | ✅ | the original research target (same stamp family); the gpu_gate relaxed AMD branch was field-verified here on a Radeon 780M |
 | other 2.x / other stamps | - | ? | re-check research anchors before deploying |
 
+### Scanner side
+
+The scanner tools do not follow the PC file stamp: they gate on the bytes of
+`/shining3d/app_tx2`, the program that owns the fan.
+
+| image | sha-256 | verified on the device |
+|---|---|---|
+| factory `app_tx2` (311 552 B) | `6ff8c9e5…af59fdff` | 2026-11-29 (law, floors, duty→rpm) |
+| patched by this build (311 552 B) | `62ada7b2…0c936dd` | 2026-12-01 in RAM, 2026-12-02 across a reboot |
+
+A scanner whose `app_tx2` is neither of these is refused, naming the word that
+did not match: `patch` will not swap it and `live` will not inject into it. The
+Wi-Fi/AP verbs and the whole read-only dashboard need no patch at all. Full
+values, offsets and the measurements:
+[docs/scanner-fan-control.md](docs/scanner-fan-control.md).
+
 ## Writing a module
 
 Copy [`examples/template`](examples/template/template.c) - it is a
@@ -422,12 +497,21 @@ rules in [docs/architecture.md](docs/architecture.md).
 
 ## Safety design
 
-* vendor DLLs are never patched on disk - proxy + in-memory detours only;
+* vendor DLLs on the PC are never patched on disk - proxy + in-memory detours
+  only, and rollback is deleting the files the manager added;
+* on the scanner the one write to a vendor binary is the fan module's `patch`,
+  gated on a byte-exact factory sha-256, with the factory image kept next to it
+  and `unpatch` reversing under the same gate; a boot that finds two owners of
+  the fan node starts neither, and a reboot rolls back anything armed in RAM.
+  Blind file patching is not offered;
 * `DllMain` never fails, risky callbacks are SEH-guarded and pass calls
   through on any error;
 * no hardcoded addresses/RVAs - name/string anchors only;
 * disabled modules are not loaded at all; a failing module disables
-  itself without affecting others.
+  itself without affecting others;
+* nothing anywhere changes transmit power, regulatory tables, the kernel,
+  `inittab`, `rcS` or a bootloader - and the boot launcher the fan module
+  installs refuses to overwrite a boot script it did not write.
 
 ## Third-party
 
