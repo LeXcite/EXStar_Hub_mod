@@ -48,9 +48,8 @@ diagnostic probe module (built into `build\modules\`, carried into the app
 by a wildcard "copy everything" deploy) detours the **same anchors**: the
 color-slot pointer and `setMarkerPoints`. Whichever module loads first
 wins; the other one degrades exactly as designed. Production deploys (the
-Mod Manager, the recipes under `tools\`) never bundle probes. The lesson
-is recorded here and in `tools\probe_on.ps1`: keep deploy lists explicit,
-and never leave a probe next to an enabled `marker_quality`.
+Mod Manager, the recipes under `tools\`) never bundle probes: keep deploy
+lists explicit, and never leave a probe next to an enabled `marker_quality`.
 
 ## Scanner firmware
 

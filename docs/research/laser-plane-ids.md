@@ -1,7 +1,7 @@
 # Laser plane range and mode caption — RE protocol
 
-The knowledge behind the `laser50` module (lines + caption). Status journal:
-`batch-2026-11-17-status.md`; the qrc machinery for the caption:
+The knowledge behind the `laser50` module (lines + caption); the qrc machinery
+for the caption is in
 `scanpage-qml-resources.md`.
 
 ---

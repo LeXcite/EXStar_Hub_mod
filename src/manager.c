@@ -415,6 +415,39 @@ static BOOL resourceWrite(LPCWSTR name, const char *dstPath)
     return ok;
 }
 
+/* RCDATA -> a buffer, with every CR dropped. Returns the length, 0 when the
+ * resource is not in this exe, -1 when it does not fit.
+ *
+ * The fan payload is shell that runs on the scanner, and build.ps1 refuses to
+ * embed a file with a CR in it. Dropping them here as well is not Doubt about
+ * that check: a CR in /etc/init.d/S06exstar-fan is a device that boots
+ * differently, which is the one thing this feature may not cause, so the last
+ * thing between the bytes and the machine is a loop that says "CR is not
+ * something this file may contain" out loud in code. */
+static int resourceData(LPCWSTR name, char *dst, int cap)
+{
+    HRSRC res = FindResourceW(g_hInst, name, MAKEINTRESOURCEW(10));
+    HGLOBAL data;
+    const unsigned char *p;
+    DWORD i, o = 0;
+
+    if (!res)
+        return 0;
+    data = LoadResource(g_hInst, res);
+    p = (const unsigned char *) LockResource(data);
+    if (!p)
+        return 0;
+    for (i = 0; i < SizeofResource(g_hInst, res); i++) {
+        if (p[i] == '\r')
+            continue;
+        if ((int) o >= cap - 1)
+            return -1;
+        dst[o++] = (char) p[i];
+    }
+    dst[o] = 0;
+    return (int) o;
+}
+
 /* A refused write is nearly always a permission problem, and a bare
  * error code sends the user hunting for the wrong file. */
 static void report(const wchar_t *fmt, ...);
@@ -875,54 +908,6 @@ static float iniGetKeyF(const char *path, const char *key, float dflt)
 }
 
 /* raw string value of `key` (trimmed) from a flat key = value file */
-static BOOL iniGetKeyS(const char *path, const char *key, char *out, size_t cap)
-{
-    static char in[4096];
-    HANDLE f;
-    DWORD got = 0;
-    char *ln, *nx;
-    size_t kl = strlen(key);
-
-    f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE)
-        return FALSE;
-    ReadFile(f, in, sizeof in - 1, &got, NULL);
-    CloseHandle(f);
-    in[got] = 0;
-
-    for (ln = in; *ln; ln = nx) {
-        char *s = ln, *eq, *k, *ve;
-        size_t vl;
-
-        nx = strchr(ln, '\n');
-        if (nx)
-            *nx++ = 0;
-        while (*s == ' ' || *s == '\t')
-            s++;
-        eq = strchr(s, '=');
-        if (!eq || _strnicmp(s, key, kl) != 0)
-            continue;
-        k = s + kl;
-        while (*k == ' ' || *k == '\t')
-            k++;
-        if (*k != '=')
-            continue;
-        ve = k + 1;
-        while (*ve == ' ' || *ve == '\t')
-            ve++;
-        vl = strlen(ve);
-        while (vl && (ve[vl - 1] == ' ' || ve[vl - 1] == '\t'
-                      || ve[vl - 1] == '\r'))
-            vl--;
-        if (vl >= cap)
-            vl = cap - 1;
-        memcpy(out, ve, vl);
-        out[vl] = 0;
-        return TRUE;
-    }
-    return FALSE;
-}
 
 /* ------------------------------------------------------------------ */
 /* animator: one shared ~8ms timer interpolates every animated float    */
@@ -1602,19 +1587,32 @@ static void uiScaleInit(void)
 /* [ui] zoom = 1.00      UI scale, applied at start-up (0 = auto)        */
 /* [ui] journal = 1      append the activity journal to                 */
 /*                       %APPDATA%\ExStar\journal.log                    */
-/* The Smart Fan card keeps nothing here on purpose: the policy is the   */
-/* fixed one below and the state that matters is the device's own        */
-/* (/tmp/exstar_fan.pid, .mode, .cal), so the card can never show a      */
-/* wish that the scanner does not run.                                   */
+/* The Silent Fan card keeps one number here: [scanner] duty, the duty the  */
+/* module's field shows and the next ON will arm. Everything else about    */
+/* the fan stays the device's own (/tmp/exstar_fan.pid, .mode, .cal, the   */
+/* RAM state bytes), so the card can never show a wish the scanner does    */
+/* not run.                                                                */
 /* ------------------------------------------------------------------ */
 static float g_zoomSaved = 0.0f;
 static BOOL  g_journalOn = TRUE;
+/* the duty the module arms at, in percent; -1 until the ini is read. The
+ * card does not take a duty any more: ON applies this number, which the
+ * command line can still change (--scanner-fan arm --fan-duty N) */
+static int   g_fanWantPct = -1;
+/* Whether the module is the thing that should be holding the fan. It is NOT
+ * derived from the fan: it is what the last deliberate ON/OFF said, kept on this
+ * PC (the ini) and on the scanner (/userdata/exstar/fan/module, read by the boot
+ * launcher). It exists because a reboot zeroes .bss - the armed state dies with
+ * the process, and without a recorded wish the module quietly becomes the factory
+ * law after every power cycle, which the user did not ask for.
+ *  -1 = the ini says nothing yet (never switched), 0 = off, 1 = on */
+static int   g_fanModuleOn = -1;
 
 /* Live calibration - re-measured 2026-11-29 by --scanner-fan learn against
- * the scanner on the cable (USB NCM, app_tx2 6ff8c9e5). Its log is
- * docs/research/fan-calibration-2026-11-29.md; an early entry in it was
- * measured while the vendor's own duty still had the wheel flying, so every
- * duty looked like it started the fan. From a standstill this fan does this:
+ * the scanner on the cable (USB NCM, app_tx2 6ff8c9e5); the numbers are kept
+ * in docs/scanner-fan-control.md. A measurement taken while the vendor's own
+ * duty still had the wheel flying made every duty look like it started the
+ * fan. From a standstill this fan does this:
  *
  *   no rotation at all    up to 36/255
  *   39-42/255             starts, slowly, around 1 300 rpm
@@ -1633,7 +1631,7 @@ static BOOL  g_journalOn = TRUE;
  * still, because a duty a marginal fan happens to accept is not a promise.
  *
  * --scanner-fan learn measures the fan that is actually fitted and leaves the
- * result on the device (/tmp/exstar_fan.cal: KICK, FLOOR, rpm); the Smart Fan
+ * result on the device (/tmp/exstar_fan.cal: KICK, FLOOR, rpm); the Silent Fan
  * card uses and shows those numbers when it has them, so a replaced fan or a
  * bearing that aged is measured instead of assumed. These constants are only
  * what a scanner nobody has measured from this PC is assumed to do. */
@@ -1641,12 +1639,63 @@ static BOOL  g_journalOn = TRUE;
 #define FAN_MARG_DUTY    61     /* up to here, starting is a coin toss   */
 #define FAN_QUIET_DUTY   72     /* starts and keeps running: the floor   */
 
-/* Smart Fan is a module, not a control panel: switched on it runs the
- * PID below, switched off (and after every reboot) the vendor curve owns
- * the fan again. The two numbers are the whole policy, so they live here
- * in one place and the card only shows what the device reports back. */
-#define SMART_FAN_HOLD  440     /* deci-deg C the loop holds            */
-#define SMART_FAN_FULL  470     /* deci-deg C where the duty tops out   */
+/* The vendor's control law exactly as its bytes state it: the two ends of the
+ * duty range and the two ramps that walk it. `tools/fan_curve_re.py --check`
+ * reads every one of these out of the factory binary and fails the build if one
+ * moved - a different firmware is not a different offset, it is a different law.
+ * The idle duty below is the one number of ours measured against this floor. */
+#define FAN_LAW_FLOOR   40      /* mov w1, #0x28: what neither probe asks for */
+#define FAN_LAW_TOP     100     /* mov w1, #0x64: the hot plateau             */
+#define FAN_LAW_A_LO    39      /* sub w0, #0x27: probe A asks above this     */
+#define FAN_LAW_A_SPAN   6      /* cmp w4, #6: ... up to A_LO + 6             */
+#define FAN_LAW_A_STEP  10      /* mul w0, #0xa: ten percent a degree         */
+#define FAN_LAW_B_LO    32      /* sub w1, #0x20: probe B asks above this     */
+#define FAN_LAW_B_SPAN  10      /* cmp w4, #0xa: ... up to B_LO + 10          */
+#define FAN_LAW_B_STEP   6      /* mul w1, #6: six percent a degree           */
+#define FAN_LAW_SCALE   255     /* mul w0, #0xff, then the divide by 100      */
+
+/* Silent Fan is a module, not a control panel: switched on it scales the
+ * vendor's own law down toward the idle duty below, switched off (and after
+ * every reboot) the vendor curve owns the fan again. The idle duty is the whole
+ * policy, so it lives here in one place and the card only shows what the device
+ * reports back. */
+#define SILENT_FAN_HOLD  440     /* deci-deg C the loop holds            */
+#define SILENT_FAN_FULL  470     /* deci-deg C where the duty tops out   */
+
+/* The idle duty: what our law asks for while the vendor's still sits on its
+ * floor of 40 %. Measured on this machine - 25 % of the law's duty is pwm 63,
+ * armed from a running fan, and it held 2 709 rpm through every sample of the
+ * rehearsal (docs/scanner-fan-control.md).
+ *
+ * FAN_IDLE_MIN is not a measurement of the same kind and does not pretend to
+ * be: the measurement behind it is in pwm, and the lowest duty this project
+ * ever confirmed a STANDING fan of this model to start from is 44/255 - three
+ * cold starts, and cold starts of that kind land at 44..58. 44/255 is 17.25 %
+ * of the law's duty, so the
+ * band opens at the whole percent above it: 18 % is pwm 45. Arming anything
+ * quieter is refused instead of tried: the cave eases from where the fan
+ * already is, but the arm is not the last thing that ever touches this
+ * machine, and a fan that cannot start is not a quiet fan, it is a stopped
+ * one. */
+#define FAN_IDLE_DEFAULT 25
+#define FAN_IDLE_MIN     18
+/* the cave's ramp, spelled here so the card can say what the fan is doing
+ * between two degrees: +16 % a tick toward heat, -8 % away from it. Asymmetric
+ * on purpose - climbing is the safety direction, dropping is the one a
+ * listener hears */
+#define FANP_STEP_UP     16
+#define FANP_STEP_DOWN   8
+
+/* The duty the module arms at, in percent: the ini keeps it (the CLI's own
+ * arm writes it there), else the idle duty this build was calibrated against.
+ * A stored 0 is a real 0 here, not a missing value - and a stored value outside
+ * the band is treated as missing, so a hand-edited ini cannot arm a stall. */
+static int scFanWantedPct(void)
+{
+    if (g_fanWantPct >= FAN_IDLE_MIN && g_fanWantPct <= FAN_LAW_FLOOR)
+        return g_fanWantPct;
+    return FAN_IDLE_DEFAULT;
+}
 
 /* the settings-page behaviour controls (switch + zoom slider); the
  * journal switch paints through paintSwitch with this sentinel idx */
@@ -1698,6 +1747,60 @@ static void cfgLoad(void)
         g_zoomSaved = (float) _wtof(v);
     if (GetPrivateProfileStringW(L"ui", L"journal", L"1", v, 32, p) > 0)
         g_journalOn = _wtoi(v) != 0;
+    if (GetPrivateProfileStringW(L"scanner", L"duty", L"", v, 32, p) > 0)
+        g_fanWantPct = _wtoi(v);
+    if (g_fanWantPct < 0 || g_fanWantPct > 100)
+        g_fanWantPct = -1;
+    /* the module's intent, kept apart from the duty on purpose: a stored duty
+     * is a number the switch will use whenever it is next ON, a stored intent is
+     * the promise that the module should be holding the fan right now. A duty
+     * outside the measured band is treated as missing by scFanWantedPct() and
+     * falls back to the calibrated idle duty, so an intent can always be
+     * honoured with a number this machine was measured to spin its fan at */
+    if (GetPrivateProfileStringW(L"scanner", L"fan_module_on", L"", v, 32, p) > 0)
+        g_fanModuleOn = _wtoi(v) != 0;
+}
+
+static void cfgSaveFanDuty(int pct)
+{
+    wchar_t p[MAX_PATH], v[32];
+
+    cfgPathW(p, MAX_PATH, L"exstar_modmanager.ini");
+    swprintf(v, 32, L"%d", pct);
+    WritePrivateProfileStringW(L"scanner", L"duty", v, p);
+}
+
+/* The ini is the whole truth about the intent, and an `arm`/`disarm`/`unpatch`
+ * from a terminal is ANOTHER process writing it. A GUI that trusted only its
+ * in-memory g_fanModuleOn would re-arm the very thing the user had just
+ * disarmed in a terminal, and for this tool "I disarmed it" is a promise about
+ * the fan. So the write path re-reads one small file first; a poll that never
+ * reaches a write never pays the read. Absent key means "no decision saved",
+ * which is off, the same reading cfgLoad gives it on a fresh start. */
+static BOOL cfgFanIntentLive(void)
+{
+    wchar_t p[MAX_PATH], v[16];
+
+    cfgPathW(p, MAX_PATH, L"exstar_modmanager.ini");
+    if (GetPrivateProfileStringW(L"scanner", L"fan_module_on", L"",
+                                 v, 16, p) <= 0)
+        return FALSE;
+    return _wtoi(v) != 0;
+}
+
+/* the module's intent, see g_fanModuleOn. Written by the switch and by arm and
+ * disarm, because all three are a deliberate decision about what should be
+ * holding the fan; a poll that re-arms never writes it (it only obeys it) */
+static void cfgSaveFanModule(BOOL on)
+{
+    wchar_t p[MAX_PATH];
+
+    if (g_fanModuleOn == (on ? 1 : 0))
+        return;
+    g_fanModuleOn = on ? 1 : 0;
+    cfgPathW(p, MAX_PATH, L"exstar_modmanager.ini");
+    WritePrivateProfileStringW(L"scanner", L"fan_module_on",
+                               on ? L"1" : L"0", p);
 }
 
 static void cfgSaveZoom(float z)
@@ -1833,7 +1936,7 @@ static BOOL g_ambientOn;
 /* journal: a feed of the newest lines first, exactly like .feed of the
  * mockup (timestamp, level dot, text, slide-in on arrival). Owner-drawn:
  * a real EDIT cannot colour its lines or animate them.                   */
-#define FEED_MAX 32
+#define FEED_MAX 64
 #define FEED_LVL_INFO 0      /* cyan  */
 #define FEED_LVL_OK   1      /* green */
 #define FEED_LVL_WARN 2      /* amber */
@@ -1846,6 +1949,32 @@ typedef struct {
 static Feed g_feed[FEED_MAX];
 static int  g_feedN;
 static RECT g_rFeed;                     /* the feed frame (window coords)*/
+
+/* The frame shows a window of the feed, not just its top. A scanner action
+ * writes what it measured - a fan calibration is some twenty lines over three
+ * minutes - and a card that only ever paints the newest lines loses the older
+ * ones as fast as they arrive, with no way back. Newest first stays the
+ * default (g_feedFollow), the wheel over the frame or its thumb reads back
+ * through the history, and scrolling to the top hands the view back to the
+ * live end. The whole journal is on disk next to the ini either way. */
+static int   g_feedTop;                  /* first drawn line, 0 = newest    */
+static int   g_feedFollow = 1;           /* pinned to the newest line       */
+static int   g_feedRows;                 /* rows that fit the frame         */
+static int   g_feedMaxTop;               /* deepest the window can reach    */
+static RECT  g_feedTrack;                /* the scroll track, as drawn      */
+static RECT  g_feedThumb;                /* the thumb: what a drag grabs    */
+static int   g_feedGrab;                 /* where in the thumb the grab was */
+static int   g_feedDrag;                 /* a drag is in progress           */
+
+static void feedTop(int v)
+{
+    if (v > g_feedMaxTop)
+        v = g_feedMaxTop;
+    if (v < 0)
+        v = 0;
+    g_feedTop = v;
+    g_feedFollow = (v == 0);             /* home again: follow the live end */
+}
 
 /* per-module card geometry, recomputed by the layout pass and shared by
  * the painter and the hit tester (they can never disagree)               */
@@ -1887,12 +2016,6 @@ static BOOL g_fileHas;                   /* modules\wallpaper.jpg exists   */
 #define GRID_TOP   (KPI_TOP + KPI_H + U(22) + U(26)) /* first card row     */
 #define CARD_GAP   U(12)         /* grid gap                               */
 
-static void cardHover(int i, BOOL on)
-{
-    if (i < 0 || i >= g_modCount)
-        return;
-    animTo(&g_hovA[i], on ? 1.0f : 0.0f, 180, EASE_OUT);
-}
 
 /* journal line levels: the mockup colours its dots, so the manager reads
  * the wording of its own messages instead of carrying a level argument */
@@ -1942,6 +2065,8 @@ static void status(const wchar_t *fmt, ...)
     journalAppend(&g_feed[0].t, g_feed[0].lvl, buf);
     if (g_feedN < FEED_MAX)
         g_feedN++;
+    if (!g_feedFollow)
+        g_feedTop++;   /* a scrolled reader keeps the same line in view */
     if (g_mainHwnd)
         InvalidateRect(g_mainHwnd, &g_rFeed, FALSE);
 }
@@ -1962,30 +2087,6 @@ static HFONT mkFont(int h, int weight, const wchar_t *face)
                        0, 0, CLEARTYPE_NATURAL_QUALITY, 0, face);
 }
 
-static HWND mkStatic(HWND *slot, const wchar_t *txt, int x, int y, int w,
-                     int hgt, HFONT f, HWND parent)
-{
-    HWND s = CreateWindowExW(0, L"STATIC", txt,
-                             WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
-                             x, y, w, hgt, parent, NULL, g_hInst, NULL);
-    SendMessageW(s, WM_SETFONT, (WPARAM) f, TRUE);
-    if (slot)
-        *slot = s;
-    return s;
-}
-
-/* rounded rect with a 1px border */
-static void rr(HDC dc, RECT *r, int rad, HBRUSH bg, COLORREF line)
-{
-    HPEN p = CreatePen(PS_SOLID, 1, line);
-    HGDIOBJ op = SelectObject(dc, p);
-    HGDIOBJ ob = SelectObject(dc, bg);
-
-    RoundRect(dc, r->left, r->top, r->right, r->bottom, rad * 2, rad * 2);
-    SelectObject(dc, ob);
-    SelectObject(dc, op);
-    DeleteObject(p);
-}
 
 /* ------------------------------------------------------------------ */
 /* drawing layer                                                       */
@@ -2321,12 +2422,6 @@ static int AK(int a)
 }
 
 /* --- text helpers ---------------------------------------------------- */
-static void textEllW(HDC dc, const wchar_t *s, RECT *r, UINT fmt)
-{
-    /* DrawText has no "end with an ellipsis on one line"; DT_END_ELLIPSIS
-     * does it, this only guarantees the flags are set the way we want */
-    DrawTextW(dc, s, -1, r, fmt | DT_END_ELLIPSIS | DT_NOCLIP);
-}
 /* letter-spaced uppercase label: GDI has no tracking, so every glyph
  * gets the extra advance (the mockup's .seclab / .kpi .l / .onoff)     */
 static void drawSpacedW(HDC dc, const wchar_t *s, RECT *r, int sp,
@@ -2565,7 +2660,7 @@ static void paintSlider(HDC dc, RECT *r, const ExCtrl *c, BOOL enabled)
                      AK(enabled ? 255 : 110), 0, 0, 0);
     }
     SetRect(&kn, kx - kr, cy - kr, kx + kr, cy + kr);
-    gpShadow(&kn, (Gdiplus::REAL) kr, (Gdiplus::REAL) U(5), U(1), AK(120));
+    gpShadow(&kn, (Gdiplus::REAL) kr, (Gdiplus::REAL) U(5), (Gdiplus::REAL) U(1), AK(120));
     gpDot(&kn, RGB(250, 250, 250), AK(enabled ? 255 : 140));
     {   Gdiplus::Pen pn(gpc(enabled
                             ? mix(RGB(106, 106, 106), C_ACCENT,
@@ -2614,7 +2709,7 @@ static void paintPreset(HDC dc, RECT *r0, const ExCtrl *c, BOOL enabled)
     tx2 = !enabled ? RGB(95, 95, 95)    : (sel ? C_ACCENT : C_TEXT3);
 
     if (h > 0.02f)
-        gpShadow(&r, (Gdiplus::REAL) U(9), (Gdiplus::REAL) U(8), U(2),
+        gpShadow(&r, (Gdiplus::REAL) U(9), (Gdiplus::REAL) U(8), (Gdiplus::REAL) U(2),
                  (int) (65 * h));
     gpRR(&r, (Gdiplus::REAL) U(9), bg, 255, bd, 255, 1.0f);
     if (sel) {
@@ -2644,16 +2739,6 @@ static int extrasHeightOf(const ModDef *m)
     if (m->hasFileBtn)
         return CD_FBTN_H;
     return 0;
-}
-
-/* collapsed height (header only) for a given description height */
-static int cardCollapsedH(int descH)
-{
-    int th = U(19) + U(3) + descH;
-
-    if (th < CD_MINH)
-        th = CD_MINH;
-    return CD_PAD_T + th + CD_PAD_B;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2761,6 +2846,21 @@ static void gpRule(RECT *r, COLORREF c, int a0, int a1)
     if (bb.Width < 1)
         return;
     g_g->FillRectangle(&lb, bb);
+}
+/* one straight stroke, between gpBegin and gpEnd. The graphs need lines that
+ * are not a rectangle's edge: a law, a grid, a drop line under a reading. */
+static void gpStroke(float x0, float y0, float x1, float y1, COLORREF c,
+                     int a, Gdiplus::REAL w, BOOL dash)
+{
+    Gdiplus::Pen pn(gpc(c, AK(a)), w);
+
+    if (dash) {
+        Gdiplus::REAL p[2] = { 3.0f, 3.0f };
+
+        pn.SetDashPattern(p, 2);
+        pn.SetDashCap(Gdiplus::DashCapRound);
+    }
+    g_g->DrawLine(&pn, x0, y0, x1, y1);
 }
 /* dashed rounded frame (.empty) - real dashes with round caps */
 static void gpDashedRR(RECT *r, Gdiplus::REAL rad, COLORREF c, int a)
@@ -3019,9 +3119,9 @@ static void paintKpis(HDC dc, int w, int cat)
          * a lifting tile reads as lag next to the pointer */
         sh = r[i];
         OffsetRect(&sh, 0, U(2));
-        gpShadow(&sh, U(14), (Gdiplus::REAL) U(10), 0,
+        gpShadow(&sh, (Gdiplus::REAL) U(14), (Gdiplus::REAL) U(10), 0,
                  AK(85 + (int) (55 * hv)));
-        gpRR(&r[i], U(14), C_CARD, AK(255), mix(C_CARDLN, C_HILN, hv),
+        gpRR(&r[i], (Gdiplus::REAL) U(14), C_CARD, AK(255), mix(C_CARDLN, C_HILN, hv),
              AK(255), 1.0f);
     }
     SetBkMode(dc, TRANSPARENT);
@@ -3092,7 +3192,7 @@ static void paintKpis(HDC dc, int w, int cat)
                        lr.left + U(1) + U(7), (lr.top + lr.bottom) / 2 + U(4) };
             COLORREF t1;
 
-            gpHalo(&d, U(4), led, (Gdiplus::REAL) U(7), AK(190));
+            gpHalo(&d, (Gdiplus::REAL) U(4), led, (Gdiplus::REAL) U(7), AK(190));
             gpDot(&d, led, AK(255));
             t1 = GetTextColor(dc);
             (void) t1;
@@ -3106,7 +3206,7 @@ static void paintKpis(HDC dc, int w, int cat)
     /* 3: state, with the shimmer sweep */
     {   float ph = (float) (GetTickCount64() % 1800) / 1800.0f;
 
-        gpShimmer(&r[2], U(14), ph, AK(14));
+        gpShimmer(&r[2], (Gdiplus::REAL) U(14), ph, AK(14));
         SelectObject(dc, g_fontV);
         SetTextColor(dc, FK(C_TEXT3));
         SetRect(&lr, r[2].left + U(18), r[2].top + U(14), r[2].right - U(14),
@@ -3173,10 +3273,10 @@ static void paintCard(HDC dc, int i)
     {   RECT sh = card;
 
         OffsetRect(&sh, 0, U(2));
-        gpShadow(&sh, CD_RAD, (Gdiplus::REAL) (U(10) + U(16) * hv), 0,
+        gpShadow(&sh, (Gdiplus::REAL) CD_RAD, (Gdiplus::REAL) (U(10) + U(16) * hv), 0,
                  AK(90 + (int) (50 * hv)));
     }
-    gpRR(&card, CD_RAD, C_CARD, AK(255), mix(C_CARDLN, C_HILN, hv), AK(255),
+    gpRR(&card, (Gdiplus::REAL) CD_RAD, C_CARD, AK(255), mix(C_CARDLN, C_HILN, hv), AK(255),
          1.0f);
 
     /* .card.on::before - the gradient stripe on the left edge */
@@ -3260,7 +3360,7 @@ static void paintCard(HDC dc, int i)
         SetRect(&pr, r.left + nw + U(8), r.top + (U(19) - ph) / 2,
                 r.left + nw + U(8) + pw, r.top + (U(19) - ph) / 2 + ph);
         if (pr.right < G->nm.right) {
-            gpRR(&pr, U(6), RGB(44, 44, 44), AK(255), 0, 0, 0);
+            gpRR(&pr, (Gdiplus::REAL) U(6), RGB(44, 44, 44), AK(255), 0, 0, 0);
             SetTextColor(dc, FK(C_TEXT3));
             DrawTextW(dc, buf, -1, &pr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
@@ -3312,7 +3412,7 @@ static void pageRender(HDC out, RECT *rc)
  * composited with a constant alpha, offset 12px down (the .pagein of the
  * mockup) - no layered window is involved, so no child surface can go
  * black and nothing can tear.                                          */
-static void pagePaint(HWND h, HDC dc, RECT *rc)
+static void pagePaint(HDC dc, RECT *rc)
 {
     int w = rc->right - rc->left, hh = rc->bottom - rc->top;
     float a = g_pgAlpha.cur, sl = g_pgSlide.cur;
@@ -3505,7 +3605,7 @@ static LRESULT CALLBACK areaProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         RECT rc, tb;
 
         GetClientRect(h, &rc);
-        pagePaint(h, dc, &rc);
+        pagePaint(dc, &rc);
         sbThumbRect(h, &tb);
         if (!IsRectEmpty(&tb) && g_sbA.cur > 0.02f) {
             gpBegin(dc);
@@ -3717,7 +3817,7 @@ static LRESULT CALLBACK areaProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
  * fed by one read-only ssh round trip every few seconds while the
  * page is visible - the poll thread lives next to the Wi-Fi tool
  * further down this file. Telemetry stays read-only. The two control
- * areas (Smart Fan, Network) write through the very same CLI verbs the
+ * areas (Silent Fan, Network) write through the very same CLI verbs the
  * manual documents: a click starts a second copy of this manager with
  * --scanner-fan / --scanner-wifi arguments and reports what the child
  * saw into the Activity card. Nothing here talks to the device with a
@@ -3741,6 +3841,12 @@ static LRESULT CALLBACK areaProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 static void scanPollStart(void);
 static void scanPollStop(void);
 static void scanPollKick(void);
+/* defined with the patch verbs: the three state bytes, written and read back.
+ * The poll needs it too, to put the arm back after a start of app_tx2 */
+static int fanArmBytes(const wchar_t *kh, const char *pid,
+                       unsigned long long base, int want, int cur,
+                       const char **why);
+static void scanFanAutoArm(void);
 
 /* ---- snapshot, written by the poll thread, read by the painter ---- */
 typedef struct {
@@ -3761,8 +3867,33 @@ typedef struct {
     int   fanFloor;                 /* learned floor the loop holds     */
     int   fanCalRpm;                /* rpm that floor was measured at   */
     int   fanKicks;                 /* anti-stall kicks since boot      */
+    int   fanMan;                   /* duty from the mode file's last
+                                     * field: a typed manual duty, -1  */
+    int   fanPersist;               /* armed for the next boot: -1 unknown
+                                     * 0 no (RAM only) 1 yes            */
+    int   fanPloop;                 /* that loop holds the fan right now.
+                                     * Not fanLoop: the pid is in
+                                     * /userdata, not /tmp/exstar_fan.pid */
+    int   fanPdir;                  /* /userdata/exstar/fan exists: an
+                                     * uninstall left the calibration   */
+    int   fanUpd;                   /* app_tx2 is not the binary this was
+                                     * installed against: -1 unknown    */
     char  fanProg[40];              /* "coarse 48 1539" while learn runs,
                                      * "" when nothing is measuring     */
+    int   fanPatch;                 /* the hook word on disk (FM1): -1 no
+                                     * answer, 0 factory, 1 ours, 2 other */
+    BOOL  fanOrig;                  /* the .orig factory backup is there */
+    int   fanRam;                   /* the hook word in the running app
+                                     * (FM3): 0 factory, 1 ours, -1 none */
+    int   fanArmWant;               /* armed (FM2 magic): the idle duty W in
+                                     * percent the law is scaled from, -1 when
+                                     * the app is not armed                   */
+    int   fanArmCur;                /* the duty the cave holds THIS tick, in
+                                     * percent: it chases ours, so it is the
+                                     * ramp made visible (-1 when not armed)  */
+    int   fanKeep;                  /* the idle duty the scanner's own boot will
+                                     * arm (PM=): 0 nothing is promised to the
+                                     * next boot, -1 no answer                */
     int   bpct, bmv, bma;           /* % / mV / mA (normalised)         */
     int   bstat;                    /* 0 unknown 1 dischg 2 charging 3  */
     int   quality;                  /* AP quality 0..100, -1 unknown    */
@@ -3823,11 +3954,10 @@ static void scanJournal(const wchar_t *txt, int tone)
  * the same order every frame.                                        */
 enum {
     SCH_NONE = 0,
-    SCH_FAN_SW,        /* Smart Fan header: our PID on, vendor curve off */
-    SCH_BTN_RESTART, SCH_BTN_CHAN,
-    SCH_BTN_CAL        /* Smart Fan: measure the fan that is fitted      */
+    SCH_FAN_SW,        /* Silent Fan header: the module, off = the stock law */
+    SCH_BTN_RESTART, SCH_BTN_CHAN
 };
-#define SCH_N SCH_BTN_CAL
+#define SCH_N SCH_BTN_CHAN
 
 static RECT g_scHit[SCH_N + 1];     /* published by the painters        */
 static int  g_scHot  = SCH_NONE;    /* control under the pointer        */
@@ -3839,7 +3969,13 @@ typedef struct { int ok; wchar_t txt[3100]; wchar_t label[72]; } ScTaskRes;
 
 static volatile LONG g_scTaskOn = 0;
 
-typedef struct { char args[420]; wchar_t label[72]; } ScJob;
+/* scTaskStart copies the verb line with lstrcpynA, which cuts silently -
+ * a card chain longer than this would lose its last verbs in the copy and
+ * still report each verb that survived. The fan ON chain measured 283
+ * characters on 2026-12-02; scFanModuleStart checks against this cap
+ * rather than trusting it. */
+#define SC_JOB_ARGS 420
+typedef struct { char args[SC_JOB_ARGS]; wchar_t label[72]; } ScJob;
 
 /* the transport that answered last, so an action follows the dashboard
  * (USB when the cable is in, the AP otherwise) instead of guessing */
@@ -4020,89 +4156,12 @@ static void scTaskStart(const char *args, const wchar_t *label)
         InvalidateRect(g_pageArea[PAGE_SC], NULL, TRUE);
 }
 
-/* the two verbs the Smart Fan card offers; every one of them is a
- * documented CLI call and everything on the device lives in /tmp, so a
- * reboot is the rollback. The policy is fixed on purpose: hold
- * SMART_FAN_HOLD, reach the top at SMART_FAN_FULL, never ask for less than
- * the floor this machine was measured at. The old --fan-min 25 sat inside
- * the band where this fan may or may not start, which is what made it cycle
- * on and off - see docs/research/fan-calibration-2026-11-29.md. The command
- * line still exposes every parameter for a retune. */
-
-/* the duty the loop holds when the SoC is cool: what the last
- * --scanner-fan learn measured on this scanner, or, if nobody has measured
- * it from here, what this build was calibrated against
- * (docs/research/fan-calibration-2026-11-29.md). The device keeps that
- * record in /tmp/exstar_fan.cal, never the ini, so a replaced fan gets a floor
- * that matches the fan instead of a number from a note. */
-static int scFanFloor(const ScanSnap *s)
-{
-    if (s->fanFloor > 0 && s->fanFloor <= 255)
-        return s->fanFloor;
-    return FAN_QUIET_DUTY;
-}
-
-static void scFanApply(const ScanSnap *s)
-{
-    char  ip[46], args[420];
-    wchar_t jrn[180];
-    int   floor = scFanFloor(s);
-
-    if (!scTaskIp(ip, sizeof ip)) {
-        scanJournal(L"Smart Fan needs the scanner: USB 192.168.40.3 or "
-                    L"AP 192.168.42.3", 4);
-        return;
-    }
-    wsprintfA(args, "--scanner-fan apply --fan-mode shell --fan-curve pid "
-              "--fan-start %d --fan-full %d --fan-min %d --fan-max 255 "
-              "--fan-poll 200 --scanner-ip %s",
-              SMART_FAN_HOLD / 10, SMART_FAN_FULL / 10, floor, ip);
-    swprintf(jrn, 180,
-             L"Smart Fan on \u2014 our loop holds %d \u00b0C above %d/255"
-             L" in RAM, reboot restores the vendor curve",
-             SMART_FAN_HOLD / 10, floor);
-    scTaskStart(args, jrn);
-}
-
-static void scFanStop(void)
-{
-    char ip[46], args[420];
-
-    if (!scTaskIp(ip, sizeof ip)) {
-        scanJournal(L"Smart Fan needs the scanner: USB 192.168.40.3 or "
-                    L"AP 192.168.42.3", 4);
-        return;
-    }
-    wsprintfA(args, "--scanner-fan stop --scanner-ip %s", ip);
-    scTaskStart(args, L"Smart Fan off \u2014 the vendor curve is back in "
-                      L"charge");
-}
-
-/* measuring is the one action on this card that moves the fan on purpose.
- * fanLearn() walks the duty range and reads the tachometer at every step,
- * then leaves KICK/FLOOR/rpm in /tmp/exstar_fan.cal: the band under the
- * read-out, the floor the next switch-on sends, and `status` all speak
- * those numbers afterwards. A fan that has aged, gathered dust or been
- * replaced is measured on this machine instead of being guessed from a note
- * about another one. The duty goes back where it was found, the loop comes
- * back only if it was running, and a reboot still restores the vendor. */
-static void scFanCalibrate(const ScanSnap *s)
-{
-    char ip[46], args[420];
-
-    if (!scTaskIp(ip, sizeof ip)) {
-        scanJournal(L"calibration needs the scanner: USB 192.168.40.3 or "
-                    L"AP 192.168.42.3", 4);
-        return;
-    }
-    wsprintfA(args, "--scanner-fan learn --fan-curve pid --fan-start %d "
-              "--fan-full %d --fan-max 255 --fan-poll 200 --scanner-ip %s",
-              (s->fanStart > 0 ? s->fanStart : SMART_FAN_HOLD) / 10,
-              (s->fanFull  > 0 ? s->fanFull  : SMART_FAN_FULL) / 10, ip);
-    scTaskStart(args, L"measuring the fan \u2014 minutes of cold starts, the"
-                      L" card shows the duty being held; the loop returns at"
-                      L" the floor it proves");
-}
+/* The Silent Fan card offers one action: the module switch. It is a chain of
+ * documented CLI calls (scFanModuleStart above) - stop, patch, arm, and their
+ * undo - so every word the card says the CLI says too, and the child's own
+ * report is the answer. The RAM-loop verbs the card used to drive (apply,
+ * learn, install) stay in the command line, which remains the interface of
+ * record for the loop mode. */
 
 static void scApRestart(void)
 {
@@ -4141,12 +4200,14 @@ static int scTaskTone(const wchar_t *l)
 {
     if (wcsstr(l, L"RESULT: OK") || wcsstr(l, L"PATCHED")
         || wcsstr(l, L"RESTORED") || wcsstr(l, L"loop launched")
-        || wcsstr(l, L"snapshot saved"))
+        || wcsstr(l, L"snapshot saved") || wcsstr(l, L"unpatch: ok")
+        || wcsstr(l, L"armed:") || wcsstr(l, L"check ok"))
         return 2;
     if (wcsstr(l, L"failed") || wcsstr(l, L"cannot") || wcsstr(l, L"could not")
-        || wcsstr(l, L"refusing") || wcsstr(l, L"not reachable")
-        || wcsstr(l, L"unknown option") || wcsstr(l, L"out of range")
-        || wcsstr(l, L"gave up"))
+        || wcsstr(l, L"refusing") || wcsstr(l, L"refused")
+        || wcsstr(l, L"FAIL:")
+        || wcsstr(l, L"not reachable") || wcsstr(l, L"unknown option")
+        || wcsstr(l, L"out of range") || wcsstr(l, L"gave up"))
         return 4;
     if (wcsstr(l, L"RESULT:"))
         return 3;
@@ -4191,7 +4252,7 @@ static float scCl01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
 
 /* the mockup's .trow .bar: dark track + a 3-stop gradient fill.  When
  * fill <= 0 only the rail shows; a small f still paints a 2 % sliver. */
-static void scBarFill(HDC dc, int x1, int y, int x2, int h, float f,
+static void scBarFill(int x1, int y, int x2, int h, float f,
                       COLORREF c1, COLORREF c2, COLORREF c3)
 {
     RECT b = { x1, y, x2, y + h }, g;
@@ -4207,12 +4268,12 @@ static void scBarFill(HDC dc, int x1, int y, int x2, int h, float f,
         g.right = b.right;
     gpGradRR(&g, (Gdiplus::REAL) U(2), c1, c2, c3, AK(255), 0, 0, 0);
 }
-static void scGradBar(HDC dc, int x1, int y, int x2, int h, float f)
+static void scGradBar(int x1, int y, int x2, int h, float f)
 {
-    scBarFill(dc, x1, y, x2, h, f, C_GRAD1, C_GRAD2, C_GRAD3);
+    scBarFill(x1, y, x2, h, f, C_GRAD1, C_GRAD2, C_GRAD3);
 }
 /* the mockup's .stripe: 3 px gradient rail on live cards (gpBegin first) */
-static void scStripe(HDC dc, const RECT *r)
+static void scStripe(const RECT *r)
 {
     RECT s = { r->left, r->top + U(14), r->left + U(3), r->bottom - U(14) };
 
@@ -4226,8 +4287,8 @@ static void scCardBg(const RECT *r)
     RECT sh = *r;
 
     OffsetRect(&sh, 0, U(2));
-    gpShadow(&sh, U(12), (Gdiplus::REAL) U(10), 0, AK(90));
-    gpRR(r, U(12), C_CARD, AK(255), C_CARDLN, AK(255), 1.0f);
+    gpShadow(&sh, (Gdiplus::REAL) U(12), (Gdiplus::REAL) U(10), 0, AK(90));
+    gpRR(r, (Gdiplus::REAL) U(12), C_CARD, AK(255), C_CARDLN, AK(255), 1.0f);
 }
 static void scCardHead(HDC dc, const RECT *r, const wchar_t *ttl,
                        const wchar_t *chip, const wchar_t *desc)
@@ -4280,7 +4341,7 @@ static void scLedLine(HDC dc, const RECT *c, int y, COLORREF led,
     RECT d = { c->left + U(21), y + U(3), c->left + U(21) + U(7), y + U(10) };
 
     gpBegin(dc);
-    gpHalo(&d, U(3), led, (Gdiplus::REAL) U(5), AK(150));
+    gpHalo(&d, (Gdiplus::REAL) U(3), led, (Gdiplus::REAL) U(5), AK(150));
     gpDot(&d, led, AK(255));
     gpEnd();
     SelectObject(dc, g_fontM);
@@ -4329,9 +4390,9 @@ static void scAlert(HDC dc, const RECT *card, int y, const wchar_t *txt)
     float blink = ((t0 / 500) % 2) ? 1.0f : 0.45f;
 
     gpBegin(dc);
-    gpRR(&a, U(8), mix(C_CARD, C_ERR, 0.12f), AK(255),
+    gpRR(&a, (Gdiplus::REAL) U(8), mix(C_CARD, C_ERR, 0.12f), AK(255),
          mix(C_CARDLN, C_ERR, 0.55f), AK(255), 1.0f);
-    gpHalo(&d, U(3), C_ERR, (Gdiplus::REAL) U(6), AK((int) (170 * blink)));
+    gpHalo(&d, (Gdiplus::REAL) U(3), C_ERR, (Gdiplus::REAL) U(6), AK((int) (170 * blink)));
     gpDot(&d, C_ERR, AK((int) (150 + 105 * blink)));
     gpEnd();
     SelectObject(dc, g_fontM);
@@ -4340,21 +4401,90 @@ static void scAlert(HDC dc, const RECT *card, int y, const wchar_t *txt)
     DrawTextW(dc, txt, -1, &a, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
-/* what the Smart Fan card shows for the loop that is running: the mode
- * file of our loop when it is up. The card has no wish list of its own -
- * the module either runs our loop or it does not. */
-static BOOL scFanAttached(const ScanSnap *s)
+/* The module, as the poll sees it: armed means the cave is scaling the vendor's
+ * law for somebody (FM2 answers under the magic). Everything the card decides -
+ * the switch, the read-outs, the footer - reads these, never a wish of its own.
+ * The state's two numbers are duty PERCENT, the unit the law itself speaks: the
+ * cave never sees pwm at all, the vendor's own code after the hook still does
+ * the duty*255/100. */
+static BOOL scFanModuleOn(const ScanSnap *s)
 {
-    return s->fanLoop == 1;
+    return s->fanArmWant >= 0;
 }
-/* the mode word the device reports, in the card's words */
-static const wchar_t *scModeName(const char *m)
+
+/* one click of the switch: the documented CLI verbs in one child, in the
+ * order that cannot leave two writers on the node. stop is harmless when no
+ * RAM loop runs (the same call the CLI makes by hand); patch refuses itself
+ * on a binary it does not know, arm refuses on a factory hook - the child's
+ * own report is the card's answer when either says no. */
+static void scFanModuleStart(const ScanSnap *s, BOOL on)
 {
-    if (!strcmp(m, "pid"))   return L"smart pid";
-    if (!strcmp(m, "auto"))  return L"smooth ramp";
-    if (!strcmp(m, "fixed")) return L"fixed duty";
-    if (!strcmp(m, "off"))   return L"quiet floor";
-    return L"our loop";
+    char    ip[46], args[SC_JOB_ARGS];
+    wchar_t jrn[240];
+    int     pct = scFanWantedPct();
+    int     len;
+
+    (void) s;
+    if (!scTaskIp(ip, sizeof ip)) {
+        scanJournal(L"Silent Fan needs the scanner: USB 192.168.40.3 or "
+                    L"AP 192.168.42.3", 4);
+        return;
+    }
+    if (on) {
+        g_fanWantPct = pct;
+        cfgSaveFanDuty(pct);
+        cfgSaveFanModule(TRUE);
+        /* snprintf and not wsprintfA on purpose: this string carries six
+         * specifiers and wsprintfA does not count arguments, so a missing one
+         * was read off the stack and the manager died inside USER32.dll on the
+         * click (found 2026-12-01, the first real ON). The CRT printf family is
+         * checked by the compiler instead: too few arguments there is a warning,
+         * not an access violation.
+         *
+         * live is not decoration. The file swap cannot reach the process that
+         * is already running - its code was mapped before the file changed -
+         * and this vendor restarts app_tx2 only by rebooting the scanner, so
+         * without it ON would sit waiting for a start that never comes (seen on
+         * the device 2026-12-01: file patched, hook in RAM still the factory
+         * word, the rotor never moving). persist-on goes last: if any earlier
+         * verb refused, the chain stops there and a boot is never promised a
+         * law that is not on the machine. */
+        len = snprintf(args, sizeof args,
+                       "--scanner-fan stop --scanner-ip %s"
+                       " && --scanner-fan patch --scanner-ip %s"
+                       " && --scanner-fan live --scanner-ip %s"
+                       " && --scanner-fan arm --fan-duty %d --scanner-ip %s"
+                       " && --scanner-fan persist-on --fan-duty %d"
+                       " --scanner-ip %s",
+                       ip, ip, ip, pct, ip, pct, ip);
+        if (len < 0 || len >= (int) sizeof args) {
+            cfgSaveFanModule(FALSE);
+            scanJournal(L"the Silent Fan on-chain did not fit its buffer \x2014"
+                        L" nothing was asked and nothing changed", 3);
+            return;
+        }
+        swprintf(jrn, sizeof jrn,
+                 L"Silent Fan on \u2014 the law is patched, put into the running"
+                 L" app, armed at %d %%\n idle and promised to the next boot"
+                 L" (parity with the stock law's %d %% floor, 100 %% at"
+                 L"\n %d \u00b0C); each verb reports itself", pct, FAN_LAW_FLOOR,
+                 FAN_LAW_A_LO + FAN_LAW_A_SPAN);
+    } else {
+        len = snprintf(args, sizeof args,
+                       "--scanner-fan disarm --scanner-ip %s"
+                       " && --scanner-fan unpatch --scanner-ip %s", ip, ip);
+        if (len < 0 || len >= (int) sizeof args) {
+            scanJournal(L"the Silent Fan off-chain did not fit its buffer"
+                        L" \x2014 nothing was asked and nothing changed", 3);
+            return;
+        }
+        cfgSaveFanModule(FALSE);
+        swprintf(jrn, sizeof jrn,
+                 L"Silent Fan off \u2014 the hold ends, the factory binary comes"
+                 L" back from app_tx2.orig\n and the running app is put back to"
+                 L" factory code with it");
+    }
+    scTaskStart(args, jrn);
 }
 /* a stall is reported the only way the device lets us see it: duty is
  * up and the tachometer says nothing. No FANBLOCKED node exists (see
@@ -4388,8 +4518,8 @@ static void scKpi(HDC dc, RECT *r, const wchar_t *lab, const wchar_t *val,
     RECT sh = *r, t, d;
 
     OffsetRect(&sh, 0, U(2));
-    gpShadow(&sh, U(14), (Gdiplus::REAL) U(10), 0, AK(85));
-    gpRR(r, U(14), C_CARD, AK(255), C_CARDLN, AK(255), 1.0f);
+    gpShadow(&sh, (Gdiplus::REAL) U(14), (Gdiplus::REAL) U(10), 0, AK(85));
+    gpRR(r, (Gdiplus::REAL) U(14), C_CARD, AK(255), C_CARDLN, AK(255), 1.0f);
     SetBkMode(dc, TRANSPARENT);
     SelectObject(dc, g_fontV);
     SetTextColor(dc, FK(C_TEXT3));
@@ -4412,7 +4542,7 @@ static void scKpi(HDC dc, RECT *r, const wchar_t *lab, const wchar_t *val,
     /* dot + sub line */
     SetRect(&d, r->left + U(19), r->bottom - U(31), r->left + U(19) + U(7),
             r->bottom - U(31) + U(7));
-    gpHalo(&d, U(3), led, (Gdiplus::REAL) U(5), AK(150));
+    gpHalo(&d, (Gdiplus::REAL) U(3), led, (Gdiplus::REAL) U(5), AK(150));
     gpDot(&d, led, AK(255));
     SelectObject(dc, g_fontM);
     SetTextColor(dc, FK(C_TEXT2));
@@ -4420,7 +4550,7 @@ static void scKpi(HDC dc, RECT *r, const wchar_t *lab, const wchar_t *val,
             r->bottom - U(17));
     DrawTextW(dc, sub, -1, &t, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
     if (bar >= 0.0f)
-        scGradBar(dc, r->left + U(18), r->bottom - U(19),
+        scGradBar(r->left + U(18), r->bottom - U(19),
                   r->right - U(18), U(4), bar);
 }
 
@@ -4431,8 +4561,11 @@ static void scSnapUnknown(ScanSnap *s)
     s->t0 = s->girder = s->snr0 = s->snr1 = s->snr2 = s->btemp = -1;
     s->pwm = s->rpm = s->bpct = s->quality = s->ch = s->bw = -1;
     s->polar = s->upS = s->pid = -1;
-    s->fanLoop = s->fanDuty = -1;
+    s->fanLoop = s->fanDuty = s->fanMan = -1;
+    s->fanPersist = s->fanPloop = s->fanPdir = s->fanUpd = -1;
     s->fanKick = s->fanMarg = s->fanFloor = s->fanCalRpm = s->fanKicks = -1;
+    s->fanPatch = s->fanRam = s->fanArmWant = s->fanArmCur = -1;
+    s->fanKeep = -1;
 }
 
 /* the three tiles above the grid: LINK / THERMAL / POWER */
@@ -4492,14 +4625,15 @@ static void scCardThermal(HDC dc, const RECT *r, const ScanSnap *s)
 
     tv[0] = s->t0; tv[1] = s->girder; tv[2] = s->snr0; tv[3] = s->snr1;
     tv[4] = s->btemp;
-    /* the row the Smart Fan card shares is the tall one, so the map spreads
-     * its five rows to fill the card instead of floating at the top */
+    /* the row the Silent Fan card shares is the tall one - it carries the
+     * stock-against-ours graph now - so the map spreads its five rows to fill
+     * the card instead of floating at the top */
     pitch = U(20);
     {   int room = r->bottom - U(34) - (r->top + U(56));
 
         if (room > 5 * pitch + U(16)) {
             pitch = (room - U(16)) / 5;
-            if (pitch > U(30)) pitch = U(30);
+            if (pitch > U(38)) pitch = U(38);
         }
     }
     gpBegin(dc);
@@ -4508,7 +4642,7 @@ static void scCardThermal(HDC dc, const RECT *r, const ScanSnap *s)
         float f = tv[i] < 0 ? 0.0f
                 : (float) (tv[i] - 200) / 600.0f;   /* scale 20..80 °C */
         y = r->top + U(58) + i * pitch;
-        scGradBar(dc, r->left + U(118), y + U(5), r->right - U(66), U(4), f);
+        scGradBar(r->left + U(118), y + U(5), r->right - U(66), U(4), f);
     }
     gpEnd();
     scCardHead(dc, r, L"Thermal map", L"vendor rw",
@@ -4564,51 +4698,385 @@ static void scCardThermal(HDC dc, const RECT *r, const ScanSnap *s)
     }
 }
 
-/* Smart Fan: the module. Switched on, the shell loop in /tmp takes the
- * fan over (our word on top of the vendor curve, RAM only, a reboot hands
- * it back); switched off, the vendor curve is in charge again.
+/* ---- the vendor's control law, in bytes and in pixels ------------------
+ * 0x279c0 of the factory app_tx2 is the only writer of /dev/hwmon/pwm1, and
+ * the module's hook word sits INSIDE it (0x27a3c, the first word after the two
+ * probes have been compared, where w0 holds the duty in percent). The body is
+ * 36 words, so the stock law can be stated exactly instead of remembered: two
+ * temperatures in as signed bytes, one straight ramp per temperature, the
+ * higher of the two scaled to pwm.
  *
- * The card is a read-out with one action, not a control panel: rpm, duty
- * and what the device itself reports about the loop, plus a button that
- * measures the fan (fanLearn). There are no sliders on purpose - a duty knob
- * that can ask for less than the fan's start duty is only a way to make it
- * cycle on and off, and the smooth ramp plus the slew limit are what replace
- * the vendor's 25-77 PWM steps. The floor the loop will not go under is a
- * measured number: this scanner's own /tmp/exstar_fan.cal when it has been
- * measured, the log in docs/research/fan-calibration-2026-11-29.md otherwise.
- * The command line still carries every parameter for the people who want to
- * retune the loop. */
+ *   probe A - thermal_zone0, the SoC, the number this page prints:
+ *       40 % below 39 C, +10 % per degree up to 44 C, 100 % above
+ *   probe B - read through an ioctl that answers 72 C when it fails, so a
+ *   dead probe means full speed and never silence:
+ *       40 % below 32 C, +6 % per degree up to 41 C, 100 % above
+ *   duty = max(A, B);  pwm = duty * 255 / 100, truncated the way the code does
+ *
+ * The constants below are those words: `tools/fan_curve_re.py --check` reads
+ * them back out of the factory binary and fails the build if they moved, for
+ * the same reason the patch itself refuses another build - a different
+ * firmware is not a different offset, it is a different law.
+ *
+ * Two readings of ours land on A: an idle machine at 37.8 C with probe B under
+ * 32 held 102/255, and a warm one at 43 C held 204/255 - the A branch, so B
+ * was still cold there. The graph draws both ramps against the one axis it
+ * can name (A, the probe the poll reports); with B warmer the node sits above
+ * A, and the live dot shows that as it happens.
+ *
+ * The words themselves are defined above, with the idle duty they are measured
+ * against - one place for the law's numbers, including probe B's, which this
+ * graph cannot draw (the poll does not report the probe the ioctl reads) but
+ * `tools/fan_curve_re.py --check` still verifies against the binary, so the
+ * prose above cannot quietly rot into a description of old firmware. */
+
+static int fanLawBranch(int t, int lo, int span, int step)
+{
+    if (t < lo)
+        return FAN_LAW_FLOOR;
+    if (t >= lo + span)
+        return FAN_LAW_TOP;
+    return FAN_LAW_FLOOR + step * (t - lo);
+}
+/* probe A's duty at a whole degree, in percent - the unit the law speaks */
+static int fanLawA(int t)
+{
+    return fanLawBranch(t, FAN_LAW_A_LO, FAN_LAW_A_SPAN, FAN_LAW_A_STEP);
+}
+
+/* Ours, exactly as the cave computes it: the vendor's duty rescaled, not a
+ * number of our own.
+ *
+ *     d    = min(S - 40, 60)                       the stock ramp, in steps
+ *     ours = W + d * (100 - W) / 60                the same 60 steps, from W up
+ *     ours = min(ours, 100), ours = min(ours, S)   the two clamps, in that order
+ *
+ * so the curve starts at W where the stock one still sits on its floor, reaches
+ * 100 % at the very temperature the stock law reaches it (the second clamp is
+ * what makes that true on any input at all, including ones the law cannot
+ * produce), and never asks for more than the vendor does in between. The
+ * arithmetic is the cave's: integer, rounded down, the same order of clamps,
+ * which is what tools/fan_patch_build.py checks word by word (P0..P5).
+ *
+ * W - the idle duty, the ini's `[scanner] duty` and the CLI's `--fan-duty` - is
+ * the one number the module owns, and it is bounded below by the duty this
+ * machine's fan was measured to start on: a quieter hold is not a cooler one,
+ * it is a stalled rotor. */
+static int fanLawOurs(int stock, int w)
+{
+    int d, t;
+
+    if (stock < FAN_LAW_FLOOR)
+        return stock;         /* below the floor there is nothing to rescale */
+    d = stock - FAN_LAW_FLOOR;
+    if (d > FAN_LAW_TOP - FAN_LAW_FLOOR)
+        d = FAN_LAW_TOP - FAN_LAW_FLOOR;
+    t = w + d * (FAN_LAW_TOP - w) / (FAN_LAW_TOP - FAN_LAW_FLOOR);
+    if (t > FAN_LAW_TOP)
+        t = FAN_LAW_TOP;
+    return t < stock ? t : stock;
+}
+
+/* the window drawn: both ramps, both plateaus, every temperature measured on
+ * this machine (31 .. 43 C) and room on either side of them */
+#define FAN_G_LO  25
+#define FAN_G_HI  48
+
+static float fanGXf(const RECT *b, int tenths)
+{
+    return (float) b->left + ((float) tenths / 10.0f - FAN_G_LO) /
+           (FAN_G_HI - FAN_G_LO) * (float) (b->right - b->left);
+}
+/* the vertical axis is duty in percent - the unit the law itself speaks. The
+ * node answers in pwm, so a reading is placed with fanGpct. */
+static float fanGYf(const RECT *b, float pct)
+{
+    return (float) b->bottom - pct / 100.0f * (float) (b->bottom - b->top);
+}
+static float fanGpct(int pwm)
+{
+    return (float) pwm * 100.0f / (float) FAN_LAW_SCALE;
+}
+/* One law of the chart, drawn as the staircase it is: the vendor's law
+ * compares whole degrees, ours is derived from it one degree at a time, so a
+ * smooth line would invent slopes neither of them has. `duty` is the law in
+ * percent at a whole degree and `ctx` its one parameter - the idle duty for
+ * ours, nothing for the stock's. */
+typedef int (*FanLawFn)(int t, void *ctx);
+
+static int fanStairStock(int t, void *ctx)
+{
+    (void) ctx;
+    return fanLawA(t);
+}
+static int fanStairOurs(int t, void *ctx)
+{
+    return fanLawOurs(fanLawA(t), *(const int *) ctx);
+}
+
+static void fanGraphLaw(const RECT *b, COLORREF col, int a, Gdiplus::REAL w,
+                        FanLawFn duty, void *ctx)
+{
+    int t1;
+
+    for (t1 = FAN_G_LO; t1 < FAN_G_HI; t1++) {
+        float y0 = fanGYf(b, (float) duty(t1, ctx));
+        float y1 = fanGYf(b, (float) duty(t1 + 1, ctx));
+
+        gpStroke(fanGXf(b, t1 * 10), y0, fanGXf(b, (t1 + 1) * 10), y0,
+                 col, a, w, FALSE);
+        if (y0 != y1)
+            gpStroke(fanGXf(b, (t1 + 1) * 10), y0, fanGXf(b, (t1 + 1) * 10),
+                     y1, col, a, w, FALSE);
+    }
+}
+/* the same staircase once more, wide and faint, under the line that runs the
+ * rotor: the halo is what keeps the two curves apart wherever they overlap,
+ * and the overlap is the whole hot end of the axis */
+static void fanGraphHalo(const RECT *b, COLORREF col, Gdiplus::REAL w,
+                         FanLawFn duty, void *ctx)
+{
+    fanGraphLaw(b, col, 34, w + 4.0f, duty, ctx);
+}
+
+/* Stock against ours in one picture: the vendor's staircase, the staircase this
+ * module holds in its place, and this second's reading sitting on whichever of
+ * them runs the fan. Two curves, always both, in two colors: the law in charge
+ * is the accent, drawn heavier and with a halo; the one waiting for the switch
+ * is amber. The gap between them, read off the same duty axis, is the
+ * difference the switch is for, and one click moves the picture along with the
+ * rotor.
+ *
+ * Both staircases come from the factory bytes above - ours is that law passed
+ * through fanLawOurs, the same arithmetic the cave runs - so the two lines
+ * cannot disagree with the device the way a hand-drawn "expected curve" does.
+ * The dot comes from the node.
+ *
+ * `loopRuns` is the one qualification the picture needs: a shell loop of ours
+ * holds the node too, and then the dot belongs to neither line. It is the same
+ * flag the card's own loop row uses, and the caveat below keeps quiet while it
+ * is set. */
+static void scFanGraph(HDC dc, const RECT *box, const ScanSnap *s, int idle,
+                       BOOL oursOn, BOOL loopRuns)
+{
+    RECT b = *box, t;
+    int t1, pct, live = s->t0 >= 0 && s->pwm >= 0;
+    /* Both laws are drawn always, in colors that never change places: the
+     * vendor's staircase is amber, ours is the accent blue, whether the module
+     * is on or off. The switch moves how loud a line is, never which color it
+     * has - a curve that changes hue with the switch reads as a different
+     * curve, and the previous cut did exactly that (on: amber stock, blue
+     * ours; off: the two swapped).
+     *
+     * The law running the rotor is full-strength, heavy and haloed; the one
+     * waiting for the switch is sunk deep toward the plate, thin, without a
+     * halo. ON is our blue loud and the vendor's amber muted - still legible
+     * enough to compare against, but never mistakable for the law in charge;
+     * OFF is the same picture with the emphasis swapped. */
+    COLORREF stockCol = mix(C_WARN, C_FIELD, oursOn ? 0.55f : 0.0f);
+    COLORREF ourCol   = mix(C_ACCENT, C_FIELD, oursOn ? 0.0f : 0.55f);
+    Gdiplus::REAL stockW = oursOn ? 1.5f : 2.6f;
+    Gdiplus::REAL ourW   = oursOn ? 2.6f : 1.5f;
+    int stockA = oursOn ? 175 : 255, ourA = oursOn ? 255 : 175;
+
+    b.left += U(34);                  /* room for the duty labels      */
+    b.bottom -= U(23);                /* degrees, then the axis name   */
+    if (b.right - b.left < U(80) || b.bottom - b.top < U(48))
+        return;
+
+    gpBegin(dc);
+    gpRR(&b, (Gdiplus::REAL) U(6), C_FIELD, AK(255), C_LOGLN, AK(255), 1.0f);
+    /* every 20 %: the law's floor (40 %) and its plateau are both on the grid */
+    for (pct = 20; pct < 100; pct += 20)
+        gpStroke((float) b.left, fanGYf(&b, (float) pct), (float) b.right,
+                 fanGYf(&b, (float) pct), C_CARDLN, 255, 1.0f, TRUE);
+    for (t1 = FAN_G_LO + 5; t1 < FAN_G_HI; t1 += 5)
+        gpStroke(fanGXf(&b, t1 * 10), (float) b.top, fanGXf(&b, t1 * 10),
+                 (float) b.bottom, C_CARDLN, 255, 1.0f, TRUE);
+    /* the waiting law is drawn first, so the one in charge - and the halo
+     * under it - lies over it wherever the two come together, which is every
+     * degree from parity up: ours joins the stock there and stays with it */
+    if (oursOn) {
+        fanGraphLaw(&b, stockCol, stockA, stockW, fanStairStock, NULL);
+        fanGraphHalo(&b, ourCol, ourW, fanStairOurs, &idle);
+        fanGraphLaw(&b, ourCol, ourA, ourW, fanStairOurs, &idle);
+    } else {
+        fanGraphLaw(&b, ourCol, ourA, ourW, fanStairOurs, &idle);
+        fanGraphHalo(&b, stockCol, stockW, fanStairStock, NULL);
+        fanGraphLaw(&b, stockCol, stockA, stockW, fanStairStock, NULL);
+    }
+    if (live) {           /* where this machine is right now */
+        float px = fanGXf(&b, s->t0), py = fanGYf(&b, fanGpct(s->pwm));
+        RECT d = { (int) (px - U(3)), (int) (py - U(3)),
+                   (int) (px + U(3)), (int) (py + U(3)) };
+
+        gpStroke(px, py, px, (float) b.bottom, C_TEXT2, 150, 1.0f, TRUE);
+        gpHalo(&d, (Gdiplus::REAL) U(4), C_TEXT, (Gdiplus::REAL) U(4),
+               AK(140));
+        gpDot(&d, C_TEXT, AK(255));
+    }
+    gpEnd();
+
+    SetBkMode(dc, TRANSPARENT);
+    SelectObject(dc, g_fontM);
+    SetTextColor(dc, FK(C_TEXT3));
+    {   wchar_t lab[16];
+
+        for (pct = 0; pct <= 100; pct += 20) {
+            swprintf(lab, 16, L"%d %%", pct);
+            SetRect(&t, box->left, (int) fanGYf(&b, (float) pct) - U(6),
+                    b.left - U(4), (int) fanGYf(&b, (float) pct) + U(6));
+            DrawTextW(dc, lab, -1, &t, DT_RIGHT | DT_SINGLELINE);
+        }
+        for (t1 = FAN_G_LO; t1 < FAN_G_HI; t1 += 5) {
+            swprintf(lab, 16, L"%d", t1);
+            SetRect(&t, (int) fanGXf(&b, t1 * 10) - U(18), b.bottom + U(1),
+                    (int) fanGXf(&b, t1 * 10) + U(18), b.bottom + U(12));
+            DrawTextW(dc, lab, -1, &t, DT_CENTER | DT_SINGLELINE);
+        }
+        /* both axes named, so the picture needs no legend to be read as what
+         * it is: the fan's duty against the probe's temperature */
+        SetTextColor(dc, FK(C_TEXT2));
+        SetRect(&t, b.left, b.bottom + U(11), b.right, b.bottom + U(22));
+        DrawTextW(dc, L"the SoC probe's temperature, \u00b0C", -1, &t,
+                  DT_CENTER | DT_SINGLELINE);
+    }
+    {   wchar_t lab[4][96];
+        COLORREF col[4];
+        RECT lg;
+        int n = 0, i, wmax = 0, room = b.bottom - b.top;
+        SIZE sz;
+
+        /* The four sentences that make the picture readable without a manual:
+         * what the vendor's law does, what ours does, where this machine sits
+         * between them, and the one thing the axis cannot show - that the
+         * vendor compares two probes and this axis names only the SoC. Each
+         * line wears the color of the line it describes, so the bright one is
+         * the law running the rotor and the dull one the law waiting for the
+         * switch. */
+        swprintf(lab[n], 96, L"stock \x00b7 %d %% below %d \u00b0C, %d %% from %d",
+                 FAN_LAW_FLOOR, FAN_LAW_A_LO, FAN_LAW_TOP,
+                 FAN_LAW_A_LO + FAN_LAW_A_SPAN);
+        col[n++] = stockCol;
+        /* the second line is the whole argument for the switch: quieter from
+         * here, the same from there. Parity is not a promise - fanLawOurs caps
+         * at the stock law's own 100 %, at the stock law's own degree */
+        swprintf(lab[n], 96, L"ours \x00b7 %d %% below %d \u00b0C \x00b7 parity"
+                              L" at %d \u00b0C",
+                 idle, FAN_LAW_A_LO, FAN_LAW_A_LO + FAN_LAW_A_SPAN);
+        col[n++] = ourCol;
+        if (live)
+            swprintf(lab[n], 96, L"now \x00b7 %d.%d \u00b0C \x00b7 %d.%d %%"
+                                 L" \x00b7 %s wants %d %%",
+                     s->t0 / 10, s->t0 % 10,
+                     (s->pwm * 1000 / FAN_LAW_SCALE) / 10,
+                     (s->pwm * 1000 / FAN_LAW_SCALE) % 10,
+                     oursOn ? L"ours" : L"stock",
+                     oursOn ? fanLawOurs(fanLawA(s->t0 / 10), idle)
+                            : fanLawA(s->t0 / 10));
+        else
+            lstrcpynW(lab[n], L"now \x00b7 the scanner did not answer", 96);
+        col[n++] = live ? C_TEXT2 : C_TEXT3;
+        /* the one thing this axis cannot show, phrased no further than the
+         * data reaches: a node above what the running law asks of probe A is
+         * the other probe asking for more (the law takes the max of the two,
+         * and only when nothing of ours holds the fan - a loop of ours would
+         * raise the node too, and the card says when one runs). Below that
+         * says nothing at all: the law eases, so it lags behind its own
+         * number. */
+        if (room >= U(58)) {
+            float want = (float) (oursOn
+                                  ? fanLawOurs(fanLawA(s->t0 / 10), idle)
+                                  : fanLawA(s->t0 / 10));
+            BOOL hotter = live && !loopRuns && fanGpct(s->pwm) > want + 2.0f;
+
+            if (hotter)
+                lstrcpynW(lab[n], L"the other probe is hotter now \x00b7 the"
+                                  L" law takes its max", 96);
+            else
+                lstrcpynW(lab[n], L"the law takes the hotter of two probes",
+                          96);
+            col[n++] = hotter ? C_WARN : C_TEXT3;
+        }
+        /* the pane under the words is as wide as the widest word: the text
+         * needs a plate to sit on, the staircase does not need to disappear
+         * under one, and the hot end of the axis is where the law is worth
+         * looking at */
+        for (i = 0; i < n; i++) {
+            GetTextExtentPoint32W(dc, lab[i], lstrlenW(lab[i]), &sz);
+            if (sz.cx > wmax)
+                wmax = sz.cx;
+        }
+        SetRect(&lg, b.left + U(3), b.top + U(2), b.left + U(9) + wmax,
+                b.top + U(2) + n * U(12));
+        if (lg.right > b.right - U(4))
+            lg.right = b.right - U(4);
+        gpBegin(dc);
+        gpRR(&lg, (Gdiplus::REAL) U(5), C_FIELD, AK(208), C_CARDLN, 0, 0.0f);
+        gpEnd();
+        for (i = 0; i < n; i++) {
+            SetTextColor(dc, FK(col[i]));
+            SetRect(&t, b.left + U(6), b.top + U(2) + i * U(12),
+                    lg.right + U(2), b.top + U(2) + (i + 1) * U(12));
+            DrawTextW(dc, lab[i], -1, &t,
+                      DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+    }
+}
+
+/* Silent Fan: the module. Off is the fully stock machine - the vendor's own
+ * curve, nothing of ours on flash and nothing in RAM. On is one redirected
+ * word of the vendor's control law plus a cave that fills a gap in the same
+ * binary, so the vendor process stays the only writer and our part only says
+ * which duty it should ease toward (it ramps, it cannot step). That duty is
+ * a number the module keeps between runs - the ini the CLI's arm wrote - and
+ * the header names it; there is nothing to type on this page. The card is
+ * the switch and read-outs, nothing else, and the command line still carries
+ * every parameter for the people who want to retune. */
 static void scCardFan(HDC dc, const RECT *r, const ScanSnap *s)
 {
+    wchar_t hdr[96];
     RECT t;
     wchar_t v[64];
-    BOOL attached = scFanAttached(s);
+    BOOL armed = scFanModuleOn(s);
     BOOL busy = g_scTaskOn != 0;
     BOOL live = s->ok && !busy;
-    int  hold = (attached && s->fanStart > 0) ? s->fanStart : SMART_FAN_HOLD;
-    int  full = (attached && s->fanFull > 0)  ? s->fanFull  : SMART_FAN_FULL;
-    int  barY, x;
+    BOOL loopLine = s->fanLoop == 1 || s->fanPloop == 1;
+    int  my, x;
+    /* the idle duty the graph scales ours from: the one the device holds while
+     * the module is armed (FM2 answers it in percent under the magic), or the
+     * one the switch keeps between runs and one click would arm */
+    int  idle = armed && s->fanArmWant >= 0 ? s->fanArmWant
+                                            : scFanWantedPct();
 
     gpBegin(dc);
     scCardBg(r);
-    if (attached || s->rpm > 0)
-        scStripe(dc, r);          /* .on in the mockup while we are in charge */
+    if (armed || s->fanLoop == 1 || s->fanPloop == 1 || s->rpm > 0)
+        scStripe(r);          /* .on in the mockup while we are in charge */
     gpEnd();
-    scCardHead(dc, r, L"Smart Fan", L"ssh \x00b7 rw",
-               attached ? L"our loop in RAM \x00b7 rollback = reboot"
-                        : L"vendor curve \x00b7 switch on to take it over");
+    /* The header says who owns the control law and, when nobody does, the
+     * duty one click would arm: the switch has no second question to ask.
+     * The fan loops the CLI can still install are named by the `loop` line
+     * and the footer below - they are not this switch's state. */
+    if (armed)
+        swprintf(hdr, 96, L"module on \u00b7 %d %% idle \u00b7 parity at %d"
+                          L" \u00b0C", idle, FAN_LAW_A_LO + FAN_LAW_A_SPAN);
+    else
+        swprintf(hdr, 96, L"module off \x00b7 the stock law \x00b7 ON"
+                          L" arms %d %% idle", scFanWantedPct());
+    scCardHead(dc, r, L"Silent Fan", L"ssh \x00b7 rw", hdr);
 
     /* .state + .sw in the header: is the module active? */
     {   RECT sw = { r->right - U(58), r->top + U(12), r->right - U(18),
                     r->top + U(12) + U(20) };
 
         SelectObject(dc, g_fontS);
-        SetTextColor(dc, FK(attached ? C_ACCENT : C_TEXT3));
+        SetTextColor(dc, FK(armed ? C_ACCENT : C_TEXT3));
         SetRect(&t, sw.left - U(40), sw.top + U(3), sw.left - U(9),
                 sw.bottom);
-        DrawTextW(dc, attached ? L"ON" : L"OFF", -1, &t,
+        DrawTextW(dc, armed ? L"ON" : L"OFF", -1, &t,
                   DT_RIGHT | DT_SINGLELINE);
-        scToggle(dc, &sw, attached, live, SCH_FAN_SW);
+        scToggle(dc, &sw, armed, live, SCH_FAN_SW);
     }
 
     {   int third = (r->right - r->left - U(40)) / 3;
@@ -4621,12 +5089,16 @@ static void scCardFan(HDC dc, const RECT *r, const ScanSnap *s)
             SetRect(&t, x, r->top + U(54), x + third, r->top + U(54) + U(28));
             if (i == 2) {
                 SelectObject(dc, g_fontB);
-                if (!attached)
-                    lstrcpynW(v, L"vendor", 64);
-                else if (s->fanMode[0])
-                    lstrcpynW(v, scModeName(s->fanMode), 64);
+                if (armed)
+                    lstrcpynW(v, L"module", 64);
+                else if (s->fanLoop == 1)
+                    lstrcpynW(v, L"RAM loop", 64);
+                else if (s->fanPloop == 1)
+                    /* the installed loop: same program as the RAM one, its
+                     * own conf in /userdata/exstar/fan, started at boot */
+                    lstrcpynW(v, L"boot loop", 64);
                 else
-                    lstrcpynW(v, L"our loop", 64);
+                    lstrcpynW(v, L"vendor", 64);
             } else {
                 SelectObject(dc, g_fontK);
                 if (i == 0) {
@@ -4659,133 +5131,133 @@ static void scCardFan(HDC dc, const RECT *r, const ScanSnap *s)
                 else if (i == 1)
                     swprintf(cat, 48, L"duty \x00b7 pwm1 (%d/255)",
                              s->pwm < 0 ? 0 : s->pwm);
-                else lstrcpynW(cat, attached ? L"mode \x00b7 our loop"
-                                             : L"mode \x00b7 vendor loop", 48);
+                else lstrcpynW(cat, (armed || s->fanLoop == 1
+                                     || s->fanPloop == 1)
+                                   ? L"mode \x00b7 ours"
+                                   : L"mode \x00b7 vendor", 48);
                 DrawTextW(dc, cat, -1, &t, DT_LEFT | DT_SINGLELINE
                           | DT_END_ELLIPSIS);
             }
         }
     }
 
-    /* the fan's measured band, read-only. Three things live on it: the duty
-     * below which this fan does not turn at all, the marginal band where
-     * starting is a coin toss - both from /tmp/exstar_fan.cal when
-     * --scanner-fan learn has run, from the compiled constants otherwise -
-     * and the duty the node holds right now, which is the bright part. The
-     * tick is the floor the loop will not ask to go under. */
-    barY = r->top + U(112);
-    {   int x1 = r->left + U(20), x2 = r->right - U(18), w2 = x2 - x1;
-        int stall = (s->fanKick > 0 && s->fanKick < 255) ? s->fanKick
-                                                         : FAN_STALL_DUTY;
-        int marg = (s->fanMarg > 0) ? s->fanMarg
-                                  : ((s->fanKick > 0) ? stall
-                                                      : FAN_MARG_DUTY);
-        int hold = scFanFloor(s);
-        int fx = x1 + w2 * stall / 255;
-        int mx, qx;
+    /* The measured band the card used to draw here is gone with the duty
+     * field: the module is a switch, and the numbers it prints come from the
+     * poll's own read-outs above. */
+    my = r->top + U(112);
+    /* ---- module: the one honest line about the control law --------------
+     * Every clause below is a fact the poll measured (FM1/FM2/FM3), never a
+     * promise the card makes about a step it has not seen. The armed state
+     * lives in the running app's .bss, so a reboot - or any restart of the
+     * app - is the stock law again until the module is armed anew: the line
+     * says that instead of hiding it, and the switch answers in one click. */
+    {   const wchar_t *ms;
+        int mc = C_TEXT3;
+        wchar_t a[96];
 
-        if (marg < stall) marg = stall;
-        if (hold < marg) hold = marg;
-        mx = x1 + w2 * marg / 255;
-        qx = x1 + w2 * hold / 255;
-        gpBegin(dc);
-        scBarFill(dc, x1, barY, x2, U(5),
-                  s->pwm >= 0 ? (float) s->pwm / 255.0f : 0.0f,
-                  C_GRAD1, C_GRAD2, C_GRAD3);
-        {   RECT z = { x1, barY, fx, barY + U(5) };
-            RECT m = { fx, barY, mx, barY + U(5) };
-            RECT q = { qx - 1, barY - U(3), qx + 1, barY + U(8) };
-
-            gpRR(&z, (Gdiplus::REAL) U(2), mix(C_TRACK, C_ERR, 0.35f),
-                 AK(235), 0, 0, 0);
-            gpRR(&m, 0, mix(C_TRACK, C_WARN, 0.30f), AK(210), 0, 0, 0);
-            gpRR(&q, 0, C_ACCENT, AK(attached ? 235 : 90), 0, 0, 0);
-        }
-        gpEnd();
-        SetTextColor(dc, FK(C_TEXT3));
-        SelectObject(dc, g_fontM);
-        SetRect(&t, x1, barY + U(8), x2, barY + U(22));
-        {   wchar_t band[120];
-
-            if (s->fanProg[0]) {
-                /* a calibration on the device is holding a duty right now:
-                 * "coarse 48 1539" / "refine 42 1154" / "trial 58 2413",
-                 * where the numbers are the duty on the node and the last
-                 * tachometer read of that point. Shown because the whole
-                 * measurement is minutes of cold starts. */
-                char ph[12] = "", du[8] = "", rp[8] = "";
-                const wchar_t *what;
-
-                sscanf(s->fanProg, "%11s %7s %7s", ph, du, rp);
-                what = !lstrcmpA(ph, "trial")  ? L"confirming the floor"
-                     : !lstrcmpA(ph, "refine") ? L"narrowing the start"
-                     : !lstrcmpA(ph, "below")  ? L"probing downward"
-                     :                            L"sweeping duties";
-                SetTextColor(dc, FK(C_ACCENT));
-                if (rp[0] >= '0' && rp[0] <= '9')
-                    swprintf(band, 120, L"%s \x00b7 holding %S/255"
-                                        L" \x00b7 last %S rpm",
-                             what, du, rp);
-                else
-                    swprintf(band, 120, L"%s \x00b7 holding %S/255"
-                                        L" \x00b7 no reading",
-                             what, du);
+        if (s->fanPatch == 2) {
+            swprintf(a, 96, L"a binary of another build \x00b7 the patch"
+                            L" refuses it \x00b7 no writes");
+            ms = a;
+            mc = C_WARN;
+        } else if (armed) {
+            /* cur is the cave's own state, read from the running app: it is the
+             * ramp made visible, so "on" is not a claim about a duty the fan
+             * has already reached */
+            if (s->fanArmCur >= 0)
+                swprintf(a, 96, L"on \u00b7 %d %% idle \u00b7 now %d %% \u00b7"
+                                L" %+d/-%d %% a tick",
+                         s->fanArmWant, s->fanArmCur, FANP_STEP_UP,
+                         FANP_STEP_DOWN);
+            else
+                swprintf(a, 96, L"on \u00b7 %d %% idle \u00b7 the state did"
+                                L" not read back", s->fanArmWant);
+            ms = a;
+            mc = C_ACCENT;
+        } else if (s->fanPatch == 1 && s->fanRam == 1) {
+            /* the law is in the file AND in the running app, and nothing is
+             * armed behind it: that is what a reboot of a patched scanner
+             * looks like, because .bss is zeroed by exec. With the switch's
+             * intent still on, the poll is putting the three bytes back this
+             * very moment (scanFanAutoArm), so the line says what is happening
+             * rather than telling the user to click */
+            if (g_fanModuleOn == 1 && s->fanLoop != 1 && s->fanPloop != 1) {
+                ms = L"on \u00b7 re-arming after the app started \u00b7 the"
+                     L" stock law until it lands";
+                mc = C_WARN;
+            } else if (g_fanModuleOn == 1) {
+                /* intent on, but one of our shell loops holds the node and
+                 * auto-arm refuses two writers, so the card must not
+                 * promise the re-arm that the code deliberately withholds */
+                ms = L"patched, not armed \x00b7 one of our loops holds the"
+                     L" node \x00b7 ON stops it first";
+                mc = C_WARN;
             } else {
-                swprintf(band, 120, L"0 \x00b7 no rotation below %d \x00b7"
-                                    L" marginal to %d \x00b7 floor %d \x00b7"
-                                    L" 255%s",
-                         stall, marg, hold,
-                         s->fanKick > 0 ? L" \x00b7 measured"
-                                        : L" \x00b7 assumed");
+                ms = L"patched, not armed \x00b7 the stock law \x00b7 ON arms"
+                     L" now, no flash write";
+                mc = C_TEXT2;
             }
-            DrawTextW(dc, band, -1, &t, DT_LEFT | DT_SINGLELINE
-                      | DT_END_ELLIPSIS);
-        }
-    }
-
-    {   const wchar_t *loopTxt, *moveTxt;
-        wchar_t a[80], b[80];
-
-        if (attached) {
-            swprintf(a, 80, L"holds %d.%d \u00b0C \x00b7 full at %d.%d "
-                            L"\u00b0C", hold / 10, hold % 10,
-                     full / 10, full % 10);
-            swprintf(b, 80, L"ramps, never steps \x00b7 floor %d/255",
-                     s->fanDuty >= 0 ? s->fanDuty : scFanFloor(s));
-            loopTxt = a;
-            moveTxt = b;
+        } else if (s->fanPatch == 1) {
+            /* the swap is on flash and the process predates it. Measured
+             * 2026-12-01: this is not a transient, the vendor restarts app_tx2
+             * only by rebooting, so the switch has to say who closes the gap */
+            if (g_fanModuleOn == 1) {
+                ms = L"on \u00b7 the running app is factory code \u00b7 ON puts"
+                     L" it in and arms";
+                mc = C_WARN;
+            } else {
+                ms = L"the patch waits for the next start of app_tx2 \x00b7"
+                     L" the stock law";
+                mc = C_WARN;
+            }
+        } else if (!s->ok) {
+            ms = L"unknown \x00b7 the scanner did not answer";
         } else {
-            loopTxt = L"vendor \x00b7 40 % at idle, steps up under load";
-            moveTxt = L"ours only \x00b7 the vendor jumps 25-77 PWM at a time";
+            ms = L"off \x00b7 the stock law \x00b7 ON patches the control"
+                 L" law and arms it";
         }
-        scKv(dc, r, barY + U(30), L"loop", loopTxt,
-             attached ? C_TEXT2 : C_TEXT3);
-        scKv(dc, r, barY + U(48), L"moves", moveTxt,
-             attached ? C_TEXT2 : C_TEXT3);
+        scKv(dc, r, my, L"module", ms, mc);
+        /* who physically writes the duty: the module, or one of the shell
+         * loops the command line can still start. The card does not control
+         * those, but a fan held by one is not the vendor's, and the switch
+         * says so rather than pretending otherwise */
+        if (s->fanLoop == 1)
+            scKv(dc, r, my + U(18), L"loop",
+                 L"our RAM loop (CLI) holds the fan \x00b7 ON stops it",
+                 C_TEXT2);
+        else if (s->fanPloop == 1)
+            scKv(dc, r, my + U(18), L"loop",
+                 L"our loop from boot (CLI install) holds the fan",
+                 C_TEXT2);
     }
 
-    /* the one action the module offers besides switching itself: measuring
-     * the fan that is actually fitted. --scanner-fan learn walks the duty
-     * range and reads the tachometer; the band above is what came back, so
-     * the card stays a read-out even here - no slider, one command. */
-    {   RECT cb = { r->left + U(20), barY + U(66),
-                    r->left + U(20) + U(140), barY + U(66) + U(26) };
+    /* ---- stock against ours -------------------------------------------
+     * The one thing a switch cannot say with words: what the fan would do on
+     * its own across the temperatures this machine actually runs at, and what
+     * it does with the module on. The staircase is the factory binary's law,
+     * the horizontal line the duty this switch holds, the dot this second's
+     * reading - so the card answers "how different is it" without a
+     * measurement the owner has to take.
+     *
+     * It fills whatever the card has between the read-outs and the footer
+     * (or the FANBLOCKED alert), which is why the row it lives in is the tall
+     * one; the geometry below is what rowH[0] is sized for. */
+    {   RECT gb = { r->left + U(18), my + (loopLine ? U(26) : U(20)),
+                    r->right - U(18),
+                    r->bottom - (scFanStalled(s) ? U(40) : U(36)) };
 
-        gpBegin(dc);
-        paintButton(dc, &cb, busy ? L"measuring\x2026" : L"Calibrate fan",
-                    g_scHot == SCH_BTN_CAL && live ? 0.85f : 0.0f, 0.0f,
-                    FALSE, live, U(8));
-        gpEnd();
-        g_scHit[SCH_BTN_CAL] = cb;
+        scFanGraph(dc, &gb, s, idle, armed, loopLine);
     }
 
+    /* The live tachograph that used to sit here is gone with the card's
+     * redesign: the module is a switch, not a dashboard, and its stream
+     * left the poller with it. The read-out above comes from the poll. */
     if (scFanStalled(s)) {
         scAlert(dc, r, r->bottom - U(34),
                 L"FANBLOCKED \x00b7 no RPM at a high duty: stop and check");
-    } else {   /* the footer carries the one thing the read-out above cannot
-                * say on its own: our loop had to kick a fan it found
-                * standing still, which means the duty it was left holding is
-                * inside the band where this fan may or may not start */
+    } else {   /* the footer says what the poll saw on flash. No "since when"
+                * here: this machine has no RTC, and a date off a clock that
+                * resets to 1970 every boot is not a number anybody measured */
         wchar_t foot[112];
         const wchar_t *txt;
 
@@ -4797,17 +5269,45 @@ static void scCardFan(HDC dc, const RECT *r, const ScanSnap *s)
             txt = L"action running \x2014 the switch waits for it";
         else if (!s->ok)
             txt = L"scanner not reachable \x2014 nothing to control";
+        else if (s->fanPatch == 2)
+            txt = L"the binary is not the build this patch knows \x2014 "
+                  L"no writes";
         else if (s->fanKicks > 0) {
             swprintf(foot, 112,
                      L"our loop kicked a standing fan %d time%s since boot"
-                     L" \x2014 that floor is too low: calibrate",
+                     L" \x2014 the floor in a calibration is set too low",
                      s->fanKicks, s->fanKicks == 1 ? L"" : L"s");
             txt = foot;
-        } else if (attached)
-            txt = L"override live \x00b7 /tmp/exstar_fan.mode \x00b7 "
-                  L"reboot restores";
+        } else if (armed) {
+            /* which promise is keeping the fan quiet tomorrow is a fact the
+             * poll measured (PM=), not a claim: the scanner can arm itself at
+             * boot, or only this PC can when it next sees the app start, and a
+             * module that was armed by hand with no intent anywhere goes back to
+             * the vendor's curve on its own - which is the honest default and
+             * worth saying out loud */
+            if (s->fanKeep > 0)
+                swprintf(foot, 112,
+                         L"the module holds it \x00b7 the scanner's own boot"
+                         L" arms it at %d %% \x00b7 no PC needed", s->fanKeep);
+            else if (g_fanModuleOn == 1)
+                swprintf(foot, 112,
+                         L"the module holds it \x00b7 this PC re-arms it after"
+                         L" a boot \x00b7 the scanner alone will not");
+            else
+                swprintf(foot, 112,
+                         L"the module holds it \x00b7 app_tx2.orig keeps the"
+                         L" factory \x00b7 a reboot gives the stock law back");
+            txt = foot;
+        }
+        else if (s->fanPatch == 1)
+            txt = (g_fanModuleOn == 1)
+                      ? L"the patched law is on flash \x00b7 this PC arms it"
+                        L" again when the app starts"
+                      : L"the patched law is on flash \x00b7 not armed"
+                        L" \x00b7 the stock law until ON";
         else
-            txt = L"vendor loop live \x00b7 max \x2248 14 200 rpm";
+            txt = L"stock \x00b7 a reboot was always the rollback \x00b7 "
+                  L"ON patches the control law";
         DrawTextW(dc, txt, -1, &t, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 }
@@ -4821,7 +5321,7 @@ static void scCardPower(HDC dc, const RECT *r, const ScanSnap *s)
     gpBegin(dc);
     scCardBg(r);
     /* charge rail; the mockup's blue-grad turns red at the 15 % floor */
-    scBarFill(dc, r->left + U(20), r->top + U(106), r->right - U(20), U(5),
+    scBarFill(r->left + U(20), r->top + U(106), r->right - U(20), U(5),
               s->bpct >= 0 ? (float) s->bpct / 100.0f : 0.0f,
               s->bpct >= 0 && s->bpct <= 15 ? C_ERR : C_GRAD1,
               s->bpct >= 0 && s->bpct <= 15 ? C_ERR : C_GRAD2,
@@ -4894,7 +5394,7 @@ static void scCardNet(HDC dc, const RECT *r, const ScanSnap *s)
     gpBegin(dc);
     scCardBg(r);
     if (s->apst[0] && !strcmp(s->apst, "ENABLED"))
-        scStripe(dc, r);          /* .on in the mockup while the AP is up */
+        scStripe(r);          /* .on in the mockup while the AP is up */
     gpEnd();
     scCardHead(dc, r, L"Network \x00b7 AP", L"ssh",
                L"hostapd chanlist 36,40,44,48 \x00b7 SSID / psk never "
@@ -4924,7 +5424,7 @@ static void scCardNet(HDC dc, const RECT *r, const ScanSnap *s)
     scKv(dc, r, y + U(40), L"quality", v, C_TEXT2);
     /* the bar rides in the quality row itself: cards can be short */
     gpBegin(dc);
-    scGradBar(dc, r->left + U(150), y + U(45), r->right - U(52), U(4),
+    scGradBar(r->left + U(150), y + U(45), r->right - U(52), U(4),
               s->quality >= 0 ? (float) s->quality / 100.0f : 0.0f);
     gpEnd();
     SelectObject(dc, g_fontL);
@@ -4972,7 +5472,7 @@ static void scCardDev(HDC dc, const RECT *r, const ScanSnap *s)
 
     gpBegin(dc);
     scCardBg(r);
-    scGradBar(dc, r->left + U(112), y + U(100), r->right - U(64), U(4),
+    scGradBar(r->left + U(112), y + U(100), r->right - U(64), U(4),
               (s->dtK > 0) ? (float) s->dfK / (float) s->dtK : 0.0f);
     gpEnd();
     scCardHead(dc, r, L"Device", L"vendor rw \x00b7 ssh",
@@ -5019,7 +5519,7 @@ static void scCardLog(HDC dc, const RECT *r, const ScJrn *jr, int n)
     scCardBg(r);
     {   RECT w = { r->left + U(16), r->top + U(50), r->right - U(16),
                    r->bottom - U(12) };
-        gpRR(&w, U(9), C_LOG, AK(255), C_LOGLN, AK(255), 1.0f);
+        gpRR(&w, (Gdiplus::REAL) U(9), C_LOG, AK(255), C_LOGLN, AK(255), 1.0f);
     }
     gpEnd();
     scCardHead(dc, r, L"Activity", L"session",
@@ -5094,12 +5594,20 @@ static void scanRender(HDC out, RECT *rc)
     if (cw < U(250)) cw = U(250);
     rh = (rc->bottom - GRID_TOP - 2 * CARD_GAP - U(4)) / 3;
     if (rh < U(180)) rh = U(180);
-    {   int rowH[3], k, total;
+    {   int rowH[3], kk, total;
 
-        /* the Smart Fan row carries the module switch, the live fan band
-         * and the policy read-out, so it is the tall one; the rest keep
-         * the mockup's compact height */
-        rowH[0] = rh < U(248) ? U(248) : rh;
+        /* the Silent Fan row carries the module switch, the read-outs, the
+         * module line, the stock-against-ours graph and the footer, so it is
+         * the tall one; the rest keep the mockup's compact height.
+         *
+         * The number is arithmetic, not taste: the module line (and the loop
+         * line under it, when a shell loop holds the fan) ends at
+         * r->top + 147, the graph needs U(23) of axes (degrees, then the axis
+         * name) and 48 of plot below that, and the footer - or the FANBLOCKED
+         * alert, which is 26 tall - owns the last U(36). Below U(254) those
+         * would be drawn on top of each other; U(296) is what leaves the
+         * staircase a shape worth reading. */
+        rowH[0] = rh < U(296) ? U(296) : rh;
         rowH[1] = rh;
         rowH[2] = rh;
         total = rowH[0] + rowH[1] + rowH[2] + 2 * CARD_GAP + U(12);
@@ -5108,8 +5616,8 @@ static void scanRender(HDC out, RECT *rc)
         if (g_scY > g_scMaxY) g_scY = g_scMaxY;
         /* stale rectangles must never keep a click alive: the painters
          * fill them again on every frame that actually draws a card */
-        for (k = 0; k <= SCH_N; k++)
-            SetRectEmpty(&g_scHit[k]);
+        for (kk = 0; kk <= SCH_N; kk++)
+            SetRectEmpty(&g_scHit[kk]);
         {   /* the grid scrolls under its own section label */
             RECT cv = { 0, GRID_TOP, w, rc->bottom };
 
@@ -5120,8 +5628,8 @@ static void scanRender(HDC out, RECT *rc)
             int x = PAGE_PAD + (i & 1) * (cw + CARD_GAP);
             int y = GRID_TOP - g_scY;
 
-            for (k = 0; k < (i >> 1); k++)
-                y += rowH[k] + CARD_GAP;
+            for (kk = 0; kk < (i >> 1); kk++)
+                y += rowH[kk] + CARD_GAP;
             SetRect(&card[i], x, y, x + cw, y + rowH[i >> 1]);
         }
     }
@@ -5134,7 +5642,7 @@ static void scanRender(HDC out, RECT *rc)
         r.bottom = card[3].bottom;
         gpBegin(out);
         if (r.bottom > r.top + U(120))
-            gpDashedRR(&r, U(16), RGB(58, 58, 58), 255);
+            gpDashedRR(&r, (Gdiplus::REAL) U(16), RGB(58, 58, 58), 255);
         gpEnd();
         if (r.bottom > r.top + U(120)) {
             cx = (r.left + r.right) / 2;
@@ -5176,7 +5684,7 @@ static void scanRender(HDC out, RECT *rc)
 
         if (th < U(28)) { tb.top = ty2 + (th - U(28)) / 2; tb.bottom = tb.top + U(28); }
         gpBegin(out);
-        gpRR(&tb, U(2), RGB(64, 64, 64), AK(255), 0, 0, 0);
+        gpRR(&tb, (Gdiplus::REAL) U(2), RGB(64, 64, 64), AK(255), 0, 0, 0);
         gpEnd();
     }
     RestoreDC(out, -1);
@@ -5227,20 +5735,49 @@ static void scClick(HWND h, int x, int y)
         L"rewritten - no vendor program is touched. The AP restarts, so "
         L"the Wi-Fi link drops for about 15 seconds; USB (192.168.40.3) "
         L"is not affected. Rollback: --scanner-wifi rollback.";
-    static const wchar_t *const FAN_CAL =
-        L"Measure the fan that is actually fitted in this scanner?\n\n"
-        L"It is stopped, then started again from a standstill at duty after"
-        L" duty, and the duties where a start is still a coin toss get tried"
-        L" a second and a third time until one of them starts it every time."
-        L" That takes several minutes, and the fan changes speed and stops on"
-        L" purpose while it runs - the card shows the point being held.\n\n"
-        L"Every point is measured from a standstill because a fan held at a"
-        L" duty it cannot start at stops accepting duty: raising it further"
-        L" is not a question you can ask it.\n\n"
-        L"Our loop is stopped for the duration and comes back at the"
-        L" measured floor if it was running. The duty is put back where it"
-        L" was found, and nothing is written to flash - a reboot still"
-        L" restores the vendor curve.";
+    static const wchar_t *const FAN_ON =
+        L"Switch the Silent Fan module on?\n\n"
+        L"One word INSIDE the vendor's control law in /shining3d/app_tx2 is"
+        L" redirected to a small piece of code that fills a gap in the same"
+        L" binary. The law is not replaced: it still runs, still compares its"
+        L" two probes and still writes the fan through its own writer. Our"
+        L" part only rescales the duty it has just computed - %d %% while the"
+        L" vendor's still sits on its floor of %d %%, the two equal again at"
+        L" %d \u00b0C, and never above what the vendor asks at any"
+        L" temperature. It moves +%d %% a tick toward heat and -%d %% away"
+        L" from it, so this law cannot make the audible steps the vendor's"
+        L" jumps make.\n\n"
+        L"The factory binary is copied to app_tx2.orig before anything is"
+        L" written, and both shapes are checked byte by byte before the"
+        L" rewrite and after it. A RAM loop of ours that holds the fan is"
+        L" stopped first, so the node never gets two writers.\n\n"
+        L"The switch asks once and one child does the rest, each verb"
+        L" checked and each one reporting itself: stop, so the node never"
+        L" gets two writers; patch, the swap on flash; live, which writes the"
+        L" same cave and the same one word into the app_tx2 that is running"
+        L" now - a swap cannot reach a process whose code was mapped before"
+        L" it, and this vendor restarts that process only by rebooting the"
+        L" scanner; arm at the idle duty the header names, %d %% today, kept"
+        L" between runs; and persist, which installs the boot launcher at"
+        L" /etc/init.d/S06exstar-fan and the helper it calls, so the scanner"
+        L" arms itself at the next boot with no PC on the cable. Nothing is"
+        L" injected over a binary this patch does not know, and a reboot"
+        L" always disarms first: .bss is zeroed, so the fan is the stock law"
+        L" until the module is armed anew - by you, by this window when it"
+        L" sees the app start, or by the scanner's own boot. Rollback: switch"
+        L" it off.";
+    static const wchar_t *const FAN_OFF =
+        L"Switch the Silent Fan module off?\n\n"
+        L"The hold ends first, so from this moment the fan follows the"
+        L" law that is in the binary again. Then the factory program is"
+        L" restored from app_tx2.orig, the running app is put back to factory"
+        L" code with it - hook word, cave and the three state bytes, each one"
+        L" read back after writing - and the boot's intent to re-arm goes,"
+        L" with the launcher that would have acted on it. File, memory and"
+        L" the next boot are the stock machine again.\n\n"
+        L"If the patch was put on by an earlier action and never armed, the"
+        L" fan has been following the stock law all along and only the file"
+        L" and the memory change.";
     POINT pt;
     ScanSnap s;
     int hit;
@@ -5259,16 +5796,37 @@ static void scClick(HWND h, int x, int y)
     }
     switch (hit) {
     case SCH_FAN_SW:
-        /* the module: on = our loop, off = the vendor curve */
-        if (scFanAttached(&s))
-            scFanStop();
-        else
-            scFanApply(&s);
-        break;
-    case SCH_BTN_CAL:
-        if (MessageBoxW(g_mainHwnd, FAN_CAL, L"Smart Fan calibration",
-                        MB_OKCANCEL | MB_ICONWARNING) == IDOK)
-            scFanCalibrate(&s);
+        /* the module, and the only flash writes the card makes: a yes/no
+         * question, with the chain of checked verbs behind the answer. The
+         * duty is the one the switch keeps between runs and the header
+         * names; there is nothing else to ask here */
+        if (scFanModuleOn(&s)) {
+            if (MessageBoxW(g_mainHwnd, FAN_OFF, L"Silent Fan",
+                            MB_OKCANCEL | MB_ICONWARNING) == IDOK)
+                scFanModuleStart(&s, FALSE);
+        } else {
+            /* the formatted text is 1663 characters at the gate's worst case
+             * (six three-digit numbers); with today's real numbers it is a
+             * little shorter. The buffer must stay above that or MessageBox
+             * shows a sentence cut in half - exactly the kind of lie this
+             * dialog exists to avoid - so the length is checked by the return
+             * value below rather than trusted */
+            wchar_t onMsg[2000];
+
+            if (swprintf(onMsg, 2000, FAN_ON, scFanWantedPct(),
+                         FAN_LAW_FLOOR, FAN_LAW_A_LO + FAN_LAW_A_SPAN,
+                         FANP_STEP_UP, FANP_STEP_DOWN,
+                         scFanWantedPct()) < 0) {
+                /* nothing is asked on a text that did not fit: a question cut
+                 * in half hides the consequences it exists to state */
+                scanJournal(L"the Silent Fan question did not fit its buffer"
+                            L" \u2014 nothing was asked and nothing changed", 3);
+                break;
+            }
+            if (MessageBoxW(g_mainHwnd, onMsg, L"Silent Fan",
+                            MB_OKCANCEL | MB_ICONWARNING) == IDOK)
+                scFanModuleStart(&s, TRUE);
+        }
         break;
     case SCH_BTN_RESTART:
         if (MessageBoxW(g_mainHwnd, AP_RESTART, L"Scanner access point",
@@ -5496,7 +6054,7 @@ static void navPaint(HWND h, HDC dc, RECT *rc)
         tx  = mix(tx, C_ACCENT, g_navPop.cur * selT * 0.4f);
 
         gpBegin(dc);
-        gpRR(&r, U(9), bgc, AK(255), 0, 0, 0);
+        gpRR(&r, (Gdiplus::REAL) U(9), bgc, AK(255), 0, 0, 0);
         gpEnd();
 
         SelectObject(dc, selT > 0.5f ? g_fontNB : g_fontN);
@@ -5512,7 +6070,7 @@ static void navPaint(HWND h, HDC dc, RECT *rc)
                     (r.top + r.bottom) / 2 - U(9), r.right - U(13),
                     (r.top + r.bottom) / 2 + U(9));
             gpBegin(dc);
-            gpRR(&tr, U(9), RGB(44, 44, 44), AK(255), 0, 0, 0);
+            gpRR(&tr, (Gdiplus::REAL) U(9), RGB(44, 44, 44), AK(255), 0, 0, 0);
             gpEnd();
             SelectObject(dc, g_fontM);
             SetTextColor(dc, FK(selT > 0.5f ? mix(RGB(178, 178, 178),
@@ -5537,7 +6095,7 @@ static void navPaint(HWND h, HDC dc, RECT *rc)
                    rc->bottom - U(29) };
 
         gpBegin(dc);
-        gpHalo(&d, U(4), C_OK, (Gdiplus::REAL) U(7), AK((int) (150 * blink)));
+        gpHalo(&d, (Gdiplus::REAL) U(4), C_OK, (Gdiplus::REAL) U(7), AK((int) (150 * blink)));
         gpDot(&d, C_OK, AK((int) (255 * blink)));
         gpEnd();
     }
@@ -6299,12 +6857,12 @@ static void settingsPaint(HWND h, HDC dc, RECT *rc)
         RECT sh = g_setC[i];
 
         OffsetRect(&sh, 0, U(2));
-        gpShadow(&sh, U(12), (Gdiplus::REAL) U(10), 0, AK(90));
+        gpShadow(&sh, (Gdiplus::REAL) U(12), (Gdiplus::REAL) U(10), 0, AK(90));
     }
     gpEnd();
     for (i = 0; i < 5; i++) {
         gpBegin(dc);
-        gpRR(&g_setC[i], U(12), C_CARD, AK(255),
+        gpRR(&g_setC[i], (Gdiplus::REAL) U(12), C_CARD, AK(255),
              i == 2 ? mix(C_CARDLN, RGB(98, 52, 52), 0.75f) : C_CARDLN,
              AK(255), 1.0f);
         gpEnd();
@@ -6325,13 +6883,13 @@ static void settingsPaint(HWND h, HDC dc, RECT *rc)
     {   float f = g_focusA.cur;
 
         if (f > 0.02f)
-            gpHalo(&g_setField, U(9), C_ACCENT, (Gdiplus::REAL) U(9),
+            gpHalo(&g_setField, (Gdiplus::REAL) U(9), C_ACCENT, (Gdiplus::REAL) U(9),
                    AK((int) (60 * f)));
-        gpRR(&g_setField, U(9), C_FIELD, AK(255),
+        gpRR(&g_setField, (Gdiplus::REAL) U(9), C_FIELD, AK(255),
              mix(RGB(52, 52, 52), C_ACCENT, f), AK((int) (255 - 150 * f)),
              1.0f);
         if (f > 0.02f)
-            gpRR(&g_setField, U(9), 0, 0, C_ACCENT, AK((int) (200 * f)),
+            gpRR(&g_setField, (Gdiplus::REAL) U(9), 0, 0, C_ACCENT, AK((int) (200 * f)),
                  1.4f);
     }
     gpEnd();
@@ -6351,7 +6909,7 @@ static void settingsPaint(HWND h, HDC dc, RECT *rc)
         SetRect(&d, g_setC[0].left + U(21), g_setBtn[0].bottom + U(12),
                 g_setC[0].left + U(21) + U(6), g_setBtn[0].bottom + U(18));
         gpBegin(dc);
-        gpHalo(&d, U(3), led, (Gdiplus::REAL) U(6), AK(170));
+        gpHalo(&d, (Gdiplus::REAL) U(3), led, (Gdiplus::REAL) U(6), AK(170));
         gpDot(&d, led, AK(255));
         gpEnd();
         SelectObject(dc, g_fontM);
@@ -6418,7 +6976,7 @@ static void settingsPaint(HWND h, HDC dc, RECT *rc)
          * cursor and the browser's underline */
         if (hov > 0.02f) {
             gpBegin(dc);
-            gpRR(&g_setGitR, U(8), mix(C_CARD, RGB(64, 64, 64), 0.8f),
+            gpRR(&g_setGitR, (Gdiplus::REAL) U(8), mix(C_CARD, RGB(64, 64, 64), 0.8f),
                  AK((int) (90 * hov)), 0, 0, 0.0f);
             gpEnd();
         }
@@ -7316,7 +7874,7 @@ static int convertWallpaper(const wchar_t *src, const char *dstAbs,
     gr = Gdiplus::Graphics::FromImage(&out);
     gr->SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
     gr->SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
-    gr->Clear(Gdiplus::Color::Black);
+    gr->Clear((Gdiplus::ARGB) Gdiplus::Color::Black);
     gr->DrawImage(img, Gdiplus::Rect((1920 - qw) / 2, (1080 - qh) / 2,
                                      qw, qh));
     delete gr;
@@ -7356,7 +7914,7 @@ static int convertWallpaper(const wchar_t *src, const char *dstAbs,
     return 0;
 }
 
-static void wallpaperReset(int idx)
+static void wallpaperReset(void)
 {
     char rel[MAX_PATH], abs[MAX_PATH];
     State st;
@@ -7518,12 +8076,12 @@ static void paintChip(HDC dc, RECT *r, COLORREF led, const wchar_t *txt,
     RECT tr;
 
     gpBegin(dc);
-    gpRR(r, U(8), C_CHIP, AK(255), RGB(46, 46, 46), AK(255), 1.0f);
+    gpRR(r, (Gdiplus::REAL) U(8), C_CHIP, AK(255), RGB(46, 46, 46), AK(255), 1.0f);
     if (led) {
         RECT d = { r->left + U(11), (r->top + r->bottom) / 2 - U(3),
                    r->left + U(11) + U(7), (r->top + r->bottom) / 2 + U(4) };
         if (ledA > 140)
-            gpHalo(&d, U(4), led, (Gdiplus::REAL) U(6), AK(150));
+            gpHalo(&d, (Gdiplus::REAL) U(4), led, (Gdiplus::REAL) U(6), AK(150));
         gpDot(&d, led, AK(ledA ? ledA : 255));
     }
     gpEnd();
@@ -7602,16 +8160,16 @@ static void paintFeed(HDC dc, RECT *box)
 {
     static const COLORREF lvlCol[3] = { C_ACCENT, C_OK, C_WARN };
     RECT r;
-    int y, lh = U(20), maxN, i;
+    int y, lh = U(20), maxN, i, start;
     ULONGLONG tick = GetTickCount64();
 
     gpBegin(dc);
     {   RECT sh = *box;
 
         OffsetRect(&sh, 0, U(2));
-        gpShadow(&sh, U(10), (Gdiplus::REAL) U(10), 0, AK(70));
+        gpShadow(&sh, (Gdiplus::REAL) U(10), (Gdiplus::REAL) U(10), 0, AK(70));
     }
-    gpRR(box, U(10), C_LOG, AK(255), C_LOGLN, AK(255), 1.0f);
+    gpRR(box, (Gdiplus::REAL) U(10), C_LOG, AK(255), C_LOGLN, AK(255), 1.0f);
     gpEnd();
     SetBkMode(dc, TRANSPARENT);
 
@@ -7636,6 +8194,17 @@ static void paintFeed(HDC dc, RECT *box)
 
     y = box->top + U(28);
     maxN = (box->bottom - U(8) - y) / lh;
+    g_feedRows   = maxN;
+    g_feedMaxTop = (g_feedN > maxN) ? g_feedN - maxN : 0;
+    if (g_feedTop > g_feedMaxTop)
+        g_feedTop = g_feedMaxTop;      /* lines aged out of the feed    */
+    if (g_feedTop < 0)
+        g_feedTop = 0;
+    if (g_feedTop == 0)
+        g_feedFollow = 1;
+    start = g_feedFollow ? 0 : g_feedTop;
+    SetRect(&g_feedTrack, 0, 0, 0, 0); /* no bar until one is drawn     */
+    SetRect(&g_feedThumb, 0, 0, 0, 0);
     if (g_feedN == 0) {
         SelectObject(dc, g_fontS);
         SetTextColor(dc, FK(C_TEXT3));
@@ -7643,7 +8212,7 @@ static void paintFeed(HDC dc, RECT *box)
         DrawTextW(dc, L"-", -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         return;
     }
-    for (i = 0; i < g_feedN && i < maxN; i++) {
+    for (i = start; i < g_feedN && i < start + maxN; i++) {
         Feed *f = &g_feed[i];
         float a = f->a.cur;
         wchar_t ts[16];
@@ -7671,6 +8240,28 @@ static void paintFeed(HDC dc, RECT *box)
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         g_fade = 1.0f;
         y += lh;
+    }
+    /* the bar exists only when the feed is longer than the frame, and it sits
+     * in the frame's own right padding so it never touches the text */
+    if (g_feedN > maxN) {
+        RECT tk = { box->right - U(9), box->top + U(28),
+                    box->right - U(5), box->bottom - U(10) };
+        int h  = tk.bottom - tk.top;
+        int th = (int) ((LONGLONG) h * maxN / g_feedN);
+        int tt = tk.top;
+
+        if (th < U(20))
+            th = U(20);
+        if (th > h)
+            th = h;
+        if (g_feedMaxTop > 0 && h > th)
+            tt += (int) ((LONGLONG) (h - th) * start / g_feedMaxTop);
+        g_feedTrack = tk;
+        SetRect(&g_feedThumb, tk.left, tt, tk.right, tt + th);
+        gpBegin(dc);
+        gpRR(&tk, (Gdiplus::REAL) U(2), C_TEXT3, AK(38), 0, 0, 0.0f);
+        gpRR(&g_feedThumb, (Gdiplus::REAL) U(2), C_TEXT3, AK(175), 0, 0, 0.0f);
+        gpEnd();
     }
 }
 
@@ -7874,6 +8465,73 @@ static LRESULT CALLBACK wndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
         EndPaint(hw, &ps);
         return 0;
     }
+    /* The ACTIVITY frame is the one part of this window that outgrows itself,
+     * so it owns the wheel under the pointer and a thumb that drags. A wheel
+     * anywhere else in this window is the page's business, not ours. */
+    case WM_MOUSEWHEEL: {
+        POINT pt;
+
+        pt.x = (short) LOWORD(lp);
+        pt.y = (short) HIWORD(lp);
+        if (g_feedTrack.right && PtInRect(&g_rFeed, pt)) {
+            feedTop(g_feedTop
+                    - (GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA) * 3);
+            InvalidateRect(hw, &g_rFeed, FALSE);
+            return 0;
+        }
+        return DefWindowProcW(hw, msg, wp, lp);
+    }
+    case WM_LBUTTONDOWN: {
+        POINT pt;
+
+        pt.x = (short) LOWORD(lp);
+        pt.y = (short) HIWORD(lp);
+        if (g_feedTrack.right && PtInRect(&g_feedThumb, pt)) {
+            g_feedDrag = 1;
+            g_feedGrab = pt.y - g_feedThumb.top;
+            SetCapture(hw);
+            return 0;
+        }
+        if (g_feedTrack.right && PtInRect(&g_feedTrack, pt)) {
+            /* the track beside the thumb: take the view there */
+            int h  = g_feedTrack.bottom - g_feedTrack.top;
+            int th = g_feedThumb.bottom - g_feedThumb.top;
+            int d  = pt.y - g_feedTrack.top - th / 2;
+
+            if (h > th)
+                feedTop((int) ((LONGLONG) d * g_feedMaxTop / (h - th)));
+            InvalidateRect(hw, &g_rFeed, FALSE);
+            return 0;
+        }
+        return DefWindowProcW(hw, msg, wp, lp);
+    }
+    case WM_MOUSEMOVE:
+        if (g_feedDrag && GetCapture() == hw) {
+            POINT pt;
+            int h, th, d;
+
+            pt.x = (short) LOWORD(lp);
+            pt.y = (short) HIWORD(lp);
+            h  = g_feedTrack.bottom - g_feedTrack.top;
+            th = g_feedThumb.bottom - g_feedThumb.top;
+            d  = pt.y - g_feedTrack.top - g_feedGrab;
+            if (h > th)
+                feedTop((int) ((LONGLONG) d * g_feedMaxTop / (h - th)));
+            InvalidateRect(hw, &g_rFeed, FALSE);
+            return 0;
+        }
+        return DefWindowProcW(hw, msg, wp, lp);
+    case WM_LBUTTONUP:
+        if (g_feedDrag) {
+            g_feedDrag = 0;
+            if (GetCapture() == hw)
+                ReleaseCapture();
+            return 0;
+        }
+        return DefWindowProcW(hw, msg, wp, lp);
+    case WM_CAPTURECHANGED:
+        g_feedDrag = 0;
+        return DefWindowProcW(hw, msg, wp, lp);
     case WM_COMMAND: {
         int id = LOWORD(wp);
 
@@ -7938,7 +8596,7 @@ static LRESULT CALLBACK wndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
             if (t % MAX_FILEBTNS == 0)
                 wallpaperPick(mi);
             else
-                wallpaperReset(mi);
+                wallpaperReset();
             if (g_modArea)
                 InvalidateRect(g_modArea, NULL, TRUE);
             return 0;
@@ -8206,7 +8864,7 @@ static DWORD WINAPI sshStdinWriter(void *p)
 static void sshDumpCmdDbg(const wchar_t *cmd)
 {
     wchar_t dp[MAX_PATH + 24];
-    char du[6400];
+    char du[12288];
     HANDLE hf;
 
     if (GetEnvironmentVariableW(L"EXSM_SSHDBG", NULL, 0) <= 0)
@@ -8228,15 +8886,24 @@ static void sshDumpCmdDbg(const wchar_t *cmd)
     CloseHandle(hf);
 }
 
+/* The most remote command runSsh can carry: the size of its own buffer,
+ * not an OS limit (CreateProcessW takes 32767 characters). Every poll
+ * compares its literal size against this number at compile time, so a
+ * command that outgrows the carrier is a build error on a dev machine -
+ * runSsh would otherwise hand ssh.exe a silently cut line, and a cut
+ * poll answers with half a truth. SCAN_TELE_CMD measured 3229 bytes on
+ * 2026-12-02; the room left here is what a few more read-outs may cost. */
+#define SSH_CMD_CAP 4096
+
 /* run one remote command over ssh; capture stdout+stderr (cap bytes);
  * stdinData (optional) is fed to stdin (any length, feeder thread);
  * returns exit code, -1 on timeout/pipe trouble, -2 when ssh.exe
  * cannot be started */
-static int runSsh(const wchar_t *askPath, const wchar_t *khPath,
+static int runSsh(const wchar_t *khPath,
                   const char *remote, const char *stdinData,
                   char *out, int cap, DWORD timeoutMs)
 {
-    wchar_t cmd[4096], remoteW[3200], khEsc[600];
+    wchar_t cmd[6144], remoteW[SSH_CMD_CAP], khEsc[600];
     STARTUPINFOW si = { sizeof si };
     PROCESS_INFORMATION pi;
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
@@ -8246,7 +8913,7 @@ static int runSsh(const wchar_t *askPath, const wchar_t *khPath,
     int ret, cpos;
 
     lstrcpynW(khEsc, khPath, 590);
-    a2w(remote, remoteW, 3200);
+    a2w(remote, remoteW, SSH_CMD_CAP);
     /* wsprintfW truncates at 1024 chars, and the telemetry command is
      * longer: compose the line in pieces instead. */
     cpos = 0;
@@ -8271,7 +8938,9 @@ static int runSsh(const wchar_t *askPath, const wchar_t *khPath,
 
     sshDumpCmdDbg(cmd);
 
-    if (!CreatePipe(&rdOut, &wrOut, &sa, 0)) return -1;
+    /* 64 KB, not the default: see the drain comment below - ssh must never
+     * block writing while we wait for it to exit */
+    if (!CreatePipe(&rdOut, &wrOut, &sa, 65536)) return -1;
     if (!CreatePipe(&rdIn, &wrIn, &sa, 0)) { CloseHandle(rdOut); return -1; }
     SetHandleInformation(rdOut, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(wrIn,  HANDLE_FLAG_INHERIT, 0);
@@ -8315,6 +8984,16 @@ static int runSsh(const wchar_t *askPath, const wchar_t *khPath,
     }
     CloseHandle(wrIn);
 
+    /* The old shape here waited for the process and only then read, twice:
+     * a big output (a 13 KB /proc/maps) filled the default pipe, ssh
+     * blocked writing, the wait expired, and runSsh reported a timeout for
+     * a command the device had answered fine. So: make the pipe bigger than
+     * any answer we take (the base64 of the patch script is the largest),
+     * wait for the process with the caller's deadline, then drain to EOF -
+     * EOF is guaranteed once the process is gone, and past the cap bytes
+     * are discarded: a truncated capture is honest, an rc=1 for a success
+     * is not. A response over the pipe buffer still needs a reader while
+     * ssh runs; nothing we capture comes close. */
     t0 = GetTickCount();
     for (;;) {
         HANDLE hs = pi.hProcess;
@@ -8328,9 +9007,20 @@ static int runSsh(const wchar_t *askPath, const wchar_t *khPath,
             break;
         }
     }
-    while (n + 1 < (DWORD) cap &&
-           ReadFile(rdOut, out + n, cap - 1 - (int) n, &rd, NULL) && rd)
-        n += rd;
+    for (;;) {
+        char sink[1024];
+        DWORD want;
+        char *dst;
+        if (n + 1 < (DWORD) cap) {
+            want = (DWORD) (cap - 1 - n);
+            dst = out + n;
+        } else {
+            want = (DWORD) sizeof sink;
+            dst = sink;
+        }
+        if (!ReadFile(rdOut, dst, want, &rd, NULL) || !rd) break;
+        if (dst != sink) n += rd;     /* rd <= want <= cap-1-n here */
+    }
     out[n] = 0;
 
     GetExitCodeProcess(pi.hProcess, &rc);
@@ -8433,16 +9123,16 @@ static void scanNarrow(const char *row, char *keep, int cap)
 
 /* schedule AP restart, wait, re-read state; TRUE when channel is back
  * and visible (<= 64) */
-static BOOL scanRestartAndVerify(const wchar_t *ask, const wchar_t *kh,
+static BOOL scanRestartAndVerify(const wchar_t *kh,
                                  int *finalChan)
 {
     char out[2048];
     int  i;
 
-    runSsh(ask, kh, SCAN_RESTART_CMD, NULL, out, sizeof out, 8000);
+    runSsh(kh, SCAN_RESTART_CMD, NULL, out, sizeof out, 8000);
     printf("  AP restart scheduled, waiting 12 s...\n");
     for (i = 0; i < 12; i++) Sleep(1000);
-    if (runSsh(ask, kh, SCAN_STATUS_CMD, NULL, out, sizeof out, 12000) != 0) {
+    if (runSsh(kh, SCAN_STATUS_CMD, NULL, out, sizeof out, 12000) != 0) {
         printf("  scanner not reachable yet after the restart\n");
         *finalChan = -1;
         return FALSE;
@@ -8471,7 +9161,7 @@ static int scannerWifi(const char *mode)
     if (!sshPrep(ask, kh)) { printf("cannot write temp askpass file\n"); return 1; }
 
     printf("scanner %s @ %s\n", mode, g_scanIp);
-    rc = runSsh(ask, kh, SCAN_STATUS_CMD, NULL, out, sizeof out, 12000);
+    rc = runSsh(kh, SCAN_STATUS_CMD, NULL, out, sizeof out, 12000);
     if (rc == -2) { printf("ssh.exe not found (optional Windows feature "
                            "'OpenSSH Client')\n"); sshDone(ask); return 1; }
     if (rc != 0 && !*out) {
@@ -8509,7 +9199,7 @@ static int scannerWifi(const char *mode)
     if (_stricmp(mode, "restart") == 0) {
         /* no table write: just the vendor's own init script, detached,
          * then a fresh look. The Scanner page's "AP restart" is this. */
-        if (!scanRestartAndVerify(ask, kh, &i)) {
+        if (!scanRestartAndVerify(kh, &i)) {
             printf("  RESULT: restart scheduled, but the AP did not answer"
                    " again within 12 s (channel=%d)\n", i);
             sshDone(ask);
@@ -8530,7 +9220,7 @@ static int scannerWifi(const char *mode)
         if (!haveFactory) {
             unsigned char db[8192];
             int n;
-            rc = runSsh(ask, kh, SCAN_B64DB_CMD, NULL, out, sizeof out, 15000);
+            rc = runSsh(kh, SCAN_B64DB_CMD, NULL, out, sizeof out, 15000);
             n = (rc == 0) ? b64Decode(out, db, sizeof db) : -1;
             if (n < 100 || memcmp((char *) db, "AD:", 3) != 0) {
                 printf("  could not fetch a factory backup - refusing to "
@@ -8548,13 +9238,13 @@ static int scannerWifi(const char *mode)
             cc, cc, keep);
         if (!okRowChars(keep)) { printf("internal row check failed\n");
                                  sshDone(ask); return 1; }
-        rc = runSsh(ask, kh, remote, NULL, out, sizeof out, 10000);
+        rc = runSsh(kh, remote, NULL, out, sizeof out, 10000);
         if (rc != 0 || !strstr(out, "PATCHED")) {
             printf("  patch failed:\n"); scanShow(out);
             sshDone(ask); return 1;
         }
         printf("  row %s: %s -> %s\n", cc, row, keep);
-        if (!scanRestartAndVerify(ask, kh, &i)) {
+        if (!scanRestartAndVerify(kh, &i)) {
             printf("  RESULT: restarted, but verification did not confirm a "
                    "visible channel (channel=%d)\n", i);
             sshDone(ask); return 1;
@@ -8585,7 +9275,7 @@ static int scannerWifi(const char *mode)
         fread(buf, 1, sz, f); fclose(f);
         b64Encode(buf, (int) sz, b64, (int) (sz * 4 / 3 + 8));
         free(buf);
-        rc = runSsh(ask, kh,
+        rc = runSsh(kh,
                     "base64 -d > " SCAN_DB " && sync && echo RESTORED",
                     b64, out, sizeof out, 15000);
         free(b64);
@@ -8594,7 +9284,7 @@ static int scannerWifi(const char *mode)
             sshDone(ask); return 1;
         }
         printf("  factory table restored\n");
-        scanRestartAndVerify(ask, kh, &i);
+        scanRestartAndVerify(kh, &i);
         printf("  RESULT: AP channel %d (factory behaviour is back)\n", i);
         sshDone(ask); return 0;
     }
@@ -8620,9 +9310,70 @@ static int scannerWifi(const char *mode)
 #define SC_POLL_OK_MS   5000
 #define SC_POLL_BAD_MS  12000
 
+/* The duty the card should show. While our loop owns the fan that is the duty
+ * it holds (/tmp/exstar_fan.state), not whatever sits on the node at this
+ * instant: app_tx2 writes its own number there about once a second, so the node
+ * carries a foreign value between our writes, and reporting that made the card
+ * flash the vendor's 40 % against a fan that was really being held at 20 % (a
+ * manual duty is re-asserted every 40 ms, so a foreign value there is a write
+ * in flight, not a state of the fan). With no loop running the vendor is the
+ * truth, and the node is read directly. The pid check is what makes this
+ * honest after a stop or a crash: no live pid, no claim. */
+#define SCAN_DUTY_EXPR                                                  \
+    "$(if [ -s /tmp/exstar_fan.pid ] && [ -s /tmp/exstar_fan.state ] "  \
+    "&& [ -s /tmp/exstar_fan.mode ] && "                                \
+    "kill -0 $(cat /tmp/exstar_fan.pid) 2>/dev/null; then "             \
+    "cat /tmp/exstar_fan.state; else cat /dev/hwmon/pwm1; fi "          \
+    "2>/dev/null)"
+
+/* where the persistent mode lives on the scanner. Defined here, before the
+ * first thing that quotes them, because the Scanner page's poll and the
+ * `--scanner-fan` CLI ask the same question about the same paths and must not
+ * answer it two different ways. Both are overridable on the device side
+ * (FAN_PAYLOAD, FAN_INIT), which is how the boot matrix ran an instance out of
+ * tmpfs; the manager ships the real ones. */
+#define FAN_STAGE_DIR     "/tmp/exstar.fand"
+#define FAN_PAYLOAD_DIR   "/userdata/exstar/fan"
+#define FAN_INITD         "/etc/init.d/S06exstar-fan"
+/* the launcher's first comment line: what makes the file at that name ours */
+#define FAN_LMARK         "# ExStar Mod Manager - persistent fan loop launcher"
+/* is a loop of the persistent mode running? Its pid is not /tmp/exstar_fan.pid
+ * (that is the RAM loop's), so this says what the RAM loop's LOOP= cannot. An
+ * expression, not a command, because both polls want it as one key of many. */
+#define FAN_PLOOP_EXPR                                                    \
+    "if [ -s " FAN_PAYLOAD_DIR "/pid ] && "                               \
+    "kill -0 $(cat " FAN_PAYLOAD_DIR "/pid) 2>/dev/null; "                \
+    "then echo on; else echo off; fi"
+/* the same test as one answer of a poll. The two uses are not the same shell
+ * construct, and the first version of this got it wrong: FAN_PLOOP_EXPR on its
+ * own is a command, so `echo PL=` followed by it reads `echo PL=if`, a test, and
+ * then a bare `then` - a syntax error that killed the whole one-liner before it
+ * printed a single key. Replaying the spliced command against the device is what
+ * showed it; the C compiler cannot see that a string is not a valid shell line. */
+#define FAN_PLOOP_KEY      "$(" FAN_PLOOP_EXPR ")"
+
+/* the app itself, named here too: the poll quotes it for the update check below
+ * and the fan verbs quote it for everything else. The factory profile of this
+ * binary is with the anchor table further down. */
+#define SCAN_APP       "/shining3d/app_tx2"
+
+/* The control-law patch (option D) as shell fragments, so the 5-second poll
+ * can ask the device what the CLI verbs did to it. The hook word answers all
+ * three states on its own: it is the factory `bl` or our `b` into the cave,
+ * nothing else in this build moves. The device's od prints lowercase hex with
+ * spaces, so `tr -d \  ` leaves a bare word to compare. The /proc reads are
+ * guarded the way the rehearsal guarded them: an empty base inside $(( )) is
+ * an ash syntax error, and a dead pid answers EIO - here both must leave the
+ * answer empty, not half an expression. The offsets are the gate-checked
+ * FANP_HOOK_OFF / FANP_STATE_OFF spelled as literals in fanpatch.sh too. */
+#define FAN_M1          "$((0x"                    /* p=..., b=...  then +off */
+#define FAN_M2          "+162364))"                /* the hook word's address */
+#define FAN_M3          "+10287872))"              /* magic, want, cur        */
+#define FAN_M_ORIG      SCAN_APP ".orig"
+
 static const char SCAN_TELE_CMD[] =
     "echo T0=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null); "
-    "echo PWM=$(cat /dev/hwmon/pwm1 2>/dev/null); "
+    "echo PWM=" SCAN_DUTY_EXPR "; "
     "echo RPM=$(cat /dev/hwmon/fan1_input 2>/dev/null); "
     "echo FL=$(if [ -f /tmp/exstar_fan.pid ] && "
     "kill -0 $(cat /tmp/exstar_fan.pid) 2>/dev/null; "
@@ -8631,6 +9382,80 @@ static const char SCAN_TELE_CMD[] =
     "echo FC=$(cat /tmp/exstar_fan.cal 2>/dev/null); "
     "echo FK=$(cat /tmp/exstar_fan.kicks 2>/dev/null); "
     "echo FP=$(cat /tmp/exstar_fan.cal.prog 2>/dev/null); "
+    /* the control-law patch, asked of the hook word itself. FM1: the word in
+     * the file on disk - ours, the factory word, or a build this patch does
+     * not know (printed as the word itself), with the .orig backup as a
+     * suffix. FM2/FM3: the same two addresses in
+     * the running app - the three state bytes, printed only under the magic,
+     * and the hook word as the CPU sees it. Together the three answer every
+     * state the module switch can be in, including "the swap waits for the
+     * next start". Read-only and cheap: od moves four bytes of the file, two
+     * dds move seven of the live page. Every character here is without quotes
+     * of any kind - single quotes and backslash octals both die in the ssh
+     * quoting layers (measured); tr -cd 0-9a-f joins the hex, grep ^45 is the
+     * magic test, and an empty base is refused before $(( )), never inside. */
+    "echo FM1=$(h=$(od -An -tx1 -j 162364 -N 4 " SCAN_APP " 2>/dev/null "
+    "| tr -cd 0-9a-f); o=; [ -f " FAN_M_ORIG " ] && o=+orig; "
+    "if [ x$h = xbd7b0014 ]; then echo patched$o; "
+    "elif [ x$h = x ]; then :; else echo $h$o; fi); "
+    "p=$(pidof app_tx2); b=; [ x$p != x ] && b=$(grep -m1 r-xp "
+    "/proc/$p/maps 2>/dev/null | cut -d- -f1); "
+    "echo FM2=$(if [ x$b != x ]; then dd if=/proc/$p/mem bs=1 skip="
+    FAN_M1 "$b" FAN_M3 " count=3 2>/dev/null | od -An -tx1 "
+    "| tr -cd 0-9a-f | grep ^45; fi); "
+    "echo FM3=$(if [ x$b != x ]; then dd if=/proc/$p/mem bs=1 skip="
+    FAN_M1 "$b" FAN_M2 " count=4 2>/dev/null | od -An -tx1 "
+    "| tr -cd 0-9a-f; fi); "
+    /* PM: the idle duty the scanner's OWN boot will arm, and empty unless that
+     * boot can actually do it. Three things have to be on flash for the promise
+     * to be real - the intent, the helper that acts on it, and the launcher at
+     * /etc/init.d that calls the helper - so all three are asked here rather
+     * than the intent alone. An intent whose caller is missing is exactly the
+     * half-promise this build exists to stop telling, and the card must not be
+     * the thing that says it. Two different promises live here and must not be
+     * blurred: "a boot re-arms it by itself" is true only with PM, while "this
+     * PC re-arms it when it sees the app start" is true whenever the ini says
+     * on. The user hears the difference in whether the fan is quiet with no PC
+     * on the cable, so it is asked on every poll - one cat of a two-byte file,
+     * and a line-anchored key so PM cannot be read out of PWM.
+     *
+     * The launcher is recognised by a word from its own header, spelled with
+     * dots for the spaces: this one-liner carries no quotes of any kind (see
+     * the note above the block) and a path alone would only prove that
+     * something occupies the name. */
+    "echo PM=$(if [ -f " FAN_INITD " ] && grep -q ExStar.Mod.Manager.-.persistent.fan.loop.launcher "
+    FAN_INITD " 2>/dev/null && [ -s " FAN_PAYLOAD_DIR "/fanpatch ] && "
+    "[ -f " FAN_PAYLOAD_DIR "/module ]; then "
+    "cat " FAN_PAYLOAD_DIR "/module 2>/dev/null | tr -cd 0-9; fi); "
+    /* the persistent mode, with the same three questions the CLI's PERSIST=
+     * asks: armed for the next boot (our launcher at that name, and the enable
+     * flag), holding the fan right now, and whether the payload directory is
+     * there at all after an uninstall. Same macros, so the card and
+     * `--scanner-fan status` cannot disagree about one machine.
+     *
+     * PU is the vendor-update detector. The launcher lives in rootfs and an
+     * update rewrites rootfs, so "is our launcher still the one that will
+     * boot?" is a question about a file the vendor owns, and the install
+     * recorded the binary it was installed against. sha256sum of app_tx2
+     * measures 10 ms on this scanner (311552 bytes, page cache), so it is
+     * asked on every poll - but only when there is a record to compare
+     * against, which is why the whole thing is inside the install.info test.
+     *
+     * No double quotes anywhere: runSsh wraps the command in them. Unquoted
+     * $rec/$now are safe because both are hex, a dash and digits. A record
+     * written by the installer's md5 fallback would read "changed" once and
+     * settle to "same" on the next install. */
+    "echo PE=$(if [ -f " FAN_INITD " ] && "
+    "grep -q '^" FAN_LMARK "' " FAN_INITD " 2>/dev/null && "
+    "[ -f " FAN_PAYLOAD_DIR "/enabled ]; then echo on; else echo off; fi); "
+    "echo PL=" FAN_PLOOP_KEY "; "
+    "echo PD=$(if [ -d " FAN_PAYLOAD_DIR " ]; then echo yes; else echo no; fi); "
+    "echo PU=$(rec=$(sed -n 's/^app_tx2=//p' "
+    FAN_PAYLOAD_DIR "/install.info 2>/dev/null); "
+    "if [ x$rec = x ]; then echo no-record; "
+    "else now=$(sha256sum " SCAN_APP " 2>/dev/null | awk '{print $1}')-"
+    "$(wc -c < " SCAN_APP " 2>/dev/null); "
+    "if [ x$rec = x$now ]; then echo same; else echo changed; fi; fi); "
     "echo BP=$(cat /sys/class/power_supply/SQ52205-0/capacity 2>/dev/null); "
     "echo BV=$(cat /sys/class/power_supply/SQ52205-0/voltage_now "
     "2>/dev/null); "
@@ -8657,6 +9482,27 @@ static const char SCAN_TELE_CMD[] =
     "| tail -1); "
     "echo KT=$(tail -c 120000 $L 2>/dev/null | grep -a 'typec_polar' "
     "| tail -1)";
+
+/* The poll below is one argument to ssh.exe, and runSsh carries it in a
+ * buffer of SSH_CMD_CAP bytes, cut silently rather than refused. A poll
+ * that outgrew it would not fail, it would answer with half a poll, so
+ * the length is checked where the command is written rather than
+ * discovered on a scanner. (The 3229 that first tripped this in the
+ * making: a python helper that recomposed the command from the literals
+ * mis-measured it at 1465 - the macro expansions between the literals
+ * carried most of the bulk. The compiler is the measurement here.) */
+typedef char scanTeleFits[(sizeof SCAN_TELE_CMD < SSH_CMD_CAP) ? 1 : -1];
+
+/* The control-law patch (option D). The same facts fanpatch.sh embeds;
+ * tools/fan_check_patch.py fails if any copy drifts from what
+ * tools/fan_patch_build.py derives from the factory image. They are defined
+ * here, next to the poll that reads them, because the poll's answers are
+ * exactly these words and bytes; the CLI verbs below share them. */
+#define FANP_HOOK_OFF   162364ULL     /* 0x27a3c: inside the law, after the max */
+#define FANP_STATE_OFF  10287872ULL   /* 0x9cfb00: magic, want, cur           */
+#define FANP_HOOK_W0    0x5290A3E1u   /* factory: mov w1, #0x851f             */
+#define FANP_HOOK_W1    0x14007BBDu   /* patched: b #0x46930                  */
+#define FANP_MAGIC      0x45          /* 'E': the cave obeys the state        */
 
 /* line-anchored KEY=value lookup; the value is the rest of the line */
 static BOOL scKVn(const char *out, const char *key, char *dst, int cap)
@@ -8716,6 +9562,20 @@ static BOOL scRowHas(const char *row, int ch)
     return FALSE;
 }
 
+/* one hex byte, the way the FM2 key prints the armed state */
+static int scHex2(const char *p)
+{
+    int hi, lo;
+
+    if (!p || !isxdigit((unsigned char) p[0]) || !isxdigit((unsigned char) p[1]))
+        return -1;
+    hi = isdigit((unsigned char) p[0]) ? p[0] - '0'
+                                       : (p[0] | 0x20) - 'a' + 10;
+    lo = isdigit((unsigned char) p[1]) ? p[1] - '0'
+                                       : (p[1] | 0x20) - 'a' + 10;
+    return hi * 16 + lo;
+}
+
 /* parse one telemetry answer into a fresh snapshot, then publish it
  * under the lock so the painter never sees a half-filled struct */
 static void scanApplyTele(const char *out, const char *ip, DWORD rtt)
@@ -8750,15 +9610,29 @@ static void scanApplyTele(const char *out, const char *ip, DWORD rtt)
         n.rpm = atoi(b);
     if (scKV(out, "FL=", b) && b[0])
         n.fanLoop = (b[0] == 'o' && b[1] == 'n') ? 1 : 0;
+    /* the mode that survives a reboot, in the two states that are not one:
+     * armed for the next boot, and holding the fan right now. Armed and
+     * stopped is what `stop` leaves behind, and the card has to be able to
+     * say that instead of choosing between two words */
+    if (scKV(out, "PE=", b) && b[0])
+        n.fanPersist = (b[0] == 'o' && b[1] == 'n') ? 1 : 0;
+    if (scKV(out, "PL=", b) && b[0])
+        n.fanPloop = (b[0] == 'o' && b[1] == 'n') ? 1 : 0;
+    if (scKV(out, "PD=", b) && b[0])
+        n.fanPdir = (b[0] == 'y') ? 1 : 0;
+    if (scKV(out, "PU=", b) && b[0])
+        n.fanUpd = !lstrcmpA(b, "changed") ? 1
+                 : !lstrcmpA(b, "same")    ? 0 : -1;
     if (scKV(out, "FM=", b) && b[0]) {
-        /* "<mode> <start> <full> <duty>", written by the curve loop */
+        /* "<mode> <hold> <full> <floor> <duty>", written by the loop
+         * and rewritten by --scanner-fan duty while it runs */
         char *p = b, *e;
-        int k = 0, val[3] = { 0, 0, 0 };
+        int k = 0, val[4] = { 0, 0, 0, -1 };
 
         while (*p && *p != ' ' && *p != '\t' && k < (int) sizeof n.fanMode - 1)
             n.fanMode[k++] = *p++;
         n.fanMode[k] = 0;
-        for (k = 0; k < 3; k++) {
+        for (k = 0; k < 4; k++) {
             while (*p && (*p < '0' || *p > '9')) p++;
             if (!*p) break;
             val[k] = (int) strtol(p, &e, 10);
@@ -8767,7 +9641,47 @@ static void scanApplyTele(const char *out, const char *ip, DWORD rtt)
         n.fanStart = val[0];
         n.fanFull  = val[1];
         n.fanDuty  = val[2];
+        n.fanMan   = val[3];
     }
+    /* the control-law patch, the three FM keys the command above asks. An
+     * empty value is "not there" (the poll prints the key bare), the factory
+     * word is 0, ours is 1, and any other disk word is a binary of some other
+     * build: all three stay distinct from a scanner that never answered,
+     * which leaves all three at -1. */
+    if (scKV(out, "FM1=", b)) {
+        if (!strncmp(b, "patched", 7))                     n.fanPatch = 1;
+        else if (!strncmp(b, "e1a39052", 8) || !lstrcmpA(b, "factory"))
+                                                           n.fanPatch = 0;
+        else if (b[0])                                     n.fanPatch = 2;
+        if (strstr(b, "+orig"))                            n.fanOrig = TRUE;
+    }
+    if (scKV(out, "FM2=", b) && b[0]) {
+        int magic = scHex2(b), want = scHex2(b + 2);
+
+        /* both numbers are duty PERCENT: the cave scales the vendor's own duty,
+         * so the state never speaks pwm. cur is the ramp in progress - a want
+         * of 25 read while cur says 61 is the module on its way down, and the
+         * card draws that instead of pretending a step is instantaneous. */
+        if (magic == FANP_MAGIC && want >= 0) {
+            n.fanArmWant = want;
+            n.fanArmCur  = scHex2(b + 4);
+        }
+    }
+    if (scKV(out, "FM3=", b) && b[0]) {
+        if (!lstrcmpA(b, "bd7b0014"))                      n.fanRam = 1;
+        else if (!lstrcmpA(b, "e1a39052"))                 n.fanRam = 0;
+        else if (b[0])                                     n.fanRam = 2;
+    }
+    /* the boot's promise: a bare number, or an empty PM= - which is the FACT
+     * that no boot will arm anything itself. scKV answers FALSE for an empty
+     * value and for a missing key alike, and those are two different
+     * statements, so the presence of the key carries the second one: this
+     * exe always sends the PM= echo, so an answered poll either has a number
+     * or has the empty fact. Only a poll that never came back leaves -1. */
+    if (scKV(out, "PM=", b))
+        n.fanKeep = atoi(b);
+    else if (strstr(out, "PM="))
+        n.fanKeep = 0;
     if (scKV(out, "FC=", b) && b[0]) {
         /* "KICK=36 MARG=60 FLOOR=72 RPM=3800": what the last --scanner-fan
          * learn measured on this machine - where it stops, how far the
@@ -8888,7 +9802,7 @@ static void scanPollOnce(void)
         lstrcpynA(g_scanIp, ips[idx], (int) sizeof g_scanIp);
         if (!sshPrep(ask, kh))
             break;
-        rc = runSsh(ask, kh, SCAN_TELE_CMD, NULL, out, (int) sizeof out,
+        rc = runSsh(kh, SCAN_TELE_CMD, NULL, out, (int) sizeof out,
                     9000);
         sshDone(ask);
         if (rc == 0 && strstr(out, "T0=")) {
@@ -8943,6 +9857,12 @@ static void scanPollOnce(void)
         prevCh = g_sc.ch;
     if (g_mainHwnd)
         PostMessageW(g_mainHwnd, WM_APP + 4, got >= 0, 0);
+    /* last, after the paint has been asked for: keeping the module's promise
+     * costs a round trip, and a page that is already drawn should not wait for
+     * it. It does nothing at all unless the switch says on and the app has
+     * started without a state to obey */
+    if (got >= 0)
+        scanFanAutoArm();
 }
 
 static DWORD WINAPI scanPollThread(void *p)
@@ -8954,8 +9874,8 @@ static DWORD WINAPI scanPollThread(void *p)
     for (;;) {
         ULONGLONG now = GetTickCount64();
 
-        ms = 1000;
-        if (nextAt > now && nextAt - now < 1000)
+        ms = SC_POLL_OK_MS;
+        if (nextAt > now && nextAt - now < ms)
             ms = (DWORD) (nextAt - now);
         w = WaitForSingleObject(g_scWake, ms);
         if (WaitForSingleObject(g_scStop, 0) == WAIT_OBJECT_0)
@@ -8964,6 +9884,9 @@ static DWORD WINAPI scanPollThread(void *p)
             ResetEvent(g_scWake);
             nextAt = 0;
         }
+        /* the numbers come from a poll alone now: the tachograph left with
+         * the card's redesign, and a page that is not visible has nobody
+         * waiting for the next one */
         if (!g_pageArea[PAGE_SC] || !IsWindowVisible(g_pageArea[PAGE_SC]))
             continue;
         now = GetTickCount64();
@@ -9041,14 +9964,8 @@ static void scanPollKick(void)
 static DWORD a64Movz(int rd, DWORD imm) { return 0x52800000u | ((imm & 0xFFFF) << 5) | (rd & 31); }
 static DWORD a64CmpW1(int rn, DWORD imm)
     { return 0x7100001Fu | ((imm & 0xFFF) << 10) | ((rn & 31) << 5); }
-static DWORD a64Cmp(int rn, int rm)  { return 0x6B00001Fu | ((rm & 31) << 16) | ((rn & 31) << 5); }
-static DWORD a64CmpR(int rn, int rm) { return 0x6A00001Fu | ((rm & 31) << 16) | ((rn & 31) << 5); }
 static DWORD a64Sub(int rd, int rn, DWORD imm)
     { return 0x51000000u | ((imm & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31); }
-static DWORD a64SubR(int rd, int rn, int rm)
-    { return 0x4B000000u | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31); }
-static DWORD a64AddR(int rd, int rn, int rm)
-    { return 0x0B000000u | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31); }
 static DWORD a64Madd(int rd, int rn, int rm, int ra)
     { return 0x1B000000u | ((rm & 31) << 16) | ((ra & 31) << 10) | ((rn & 31) << 5) | (rd & 31); }
 static DWORD a64Csel(int rd, int rn, int rm, int cond)
@@ -9059,7 +9976,6 @@ static DWORD a64StrW(int rt, int rn, DWORD imm12)
     { return 0xB9000000u | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31); }
 static DWORD a64Asr(int rd, int rn, int amt)
     { return 0x13000800u | ((amt & 63) << 16) | 0x7C00u | ((rn & 31) << 5) | (rd & 31); }
-static DWORD a64MovR(int rd, int rn) { return 0x2A0003E0u | ((rn & 31) << 16) | (rd & 31); }
 static DWORD a64B(DWORD from, DWORD to)
     { return 0x14000000u | (((to - from) / 4) & 0x03FFFFFFu); }
 static DWORD a64Bcond(DWORD from, DWORD to, int cond)
@@ -9080,7 +9996,7 @@ static DWORD a64Adrp(int rd, DWORD pc, DWORD target)
  * size 282624, factory anchor words cmp w12,#41 (0x7100a43f) at the
  * hook and immediates 6/40, 44/10/40 around it. apply refuses
  * anything that does not match this profile exactly. */
-#define SCAN_APP       "/shining3d/app_tx2"
+/* SCAN_APP: with the fan paths, above the poll that quotes it */
 #define FAN_F_SIZE     282624
 #define FAN_F_HOOK     151088   /* vendor: cmp w1,#41 = 0x7100a43f   */
 #define FAN_F_HOOK_W0  0x7100A43Fu
@@ -9106,7 +10022,7 @@ static DWORD a64Adrp(int rd, DWORD pc, DWORD target)
 #define FAN_LOAD_REG   12       /* register the vendor code expects */
 
 /* Live calibration (2026-11-29, USB NCM, app_tx2 6ff8c9e5): see the
- * FAN_START_DUTY/FAN_QUIET_DUTY/SMART_FAN_* definitions by the Smart Fan
+ * FAN_START_DUTY/FAN_QUIET_DUTY/SILENT_FAN_* definitions by the Silent Fan
  * card, which is where the policy the switch applies is spelled out. */
 static int g_fanGain   = 8;     /* memhook gain, x1000 (legacy knob) */
 static int g_fanTarget = 450;   /* PID target, deci-deg C            */
@@ -9114,6 +10030,8 @@ static int g_fanMin    = FAN_QUIET_DUTY, g_fanMax = 255;
 static int g_fanMinGiven = 0;   /* --fan-min on the command line: it beats the
                              * floor this scanner was measured at */
 static int g_fanPoll   = 200;   /* ms (shell mode)                   */
+static int g_fanRel    = 3000;  /* ms of vendor silence before the
+                                 * loop may go below its last duty   */
 static int g_fanSlew   = 20;    /* max PWM change per second         */
 static int g_fanKp     = 5;     /* proportional trim, PWM per deg C  */
 static int g_fanKi     = 1;     /* integral trim, PWM per deg C/s    */
@@ -9125,25 +10043,36 @@ static int g_fanRunRpm = 300;   /* rpm at or below which it is a stall */
 static const char *g_fanMode = "shell";
 
 /* The shape of the control, as --fan-curve. Without the option the loop
- * is the plain command-line PID around --fan-target. FANCURVE_SMART is
- * what the Smart Fan module sends: the same PID, but built around the
+ * is the plain command-line PID around --fan-target. FANCURVE_SILENT is
+ * what the Silent Fan module sends: the same PID, but built around the
  * card's two numbers - it holds START and the duty reaches the top at
  * FULL. AUTO is the same curve without the trim, FIXED holds one duty,
  * OFF holds the floor. The mode line goes to /tmp/exstar_fan.mode so any
  * later look - from the GUI, from the CLI, from another PC - can tell
  * what is actually running. */
 #define FANCURVE_PID    (-1)
+#define FANCURVE_MANUAL (-2)   /* a duty typed by hand */
 #define FANCURVE_AUTO   0
 #define FANCURVE_FIXED  1
 #define FANCURVE_OFF    2
-#define FANCURVE_SMART  3
+#define FANCURVE_SILENT  3
 static int  g_fanCurve = FANCURVE_PID;
 static int  g_fanDutyPct = 40;  /* FIXED duty, percent of the 0..255 node */
 static int  g_fanStart   = 440; /* curve start / PID target, deci-deg    */
 static int  g_fanFull    = 470; /* curve end, where the duty tops out    */
-static const char *const fanCurveName[4] =
-    { "auto", "fixed", "off", "pid" };
+static const char *const fanCurveName[5] =
+    { "auto", "fixed", "off", "pid", "manual" };
+/* the temperature where a curve stops sitting on its floor: the PID setpoint
+ * for the two PID curves, the ramp start for the vendor-shaped ones */
+#define FAN_HOLD_CURVE()                                                \
+    ((g_fanCurve == FANCURVE_PID || g_fanCurve == FANCURVE_MANUAL)      \
+     ? g_fanTarget : g_fanStart)
 static BOOL g_fanCurveGiven = FALSE;  /* --fan-curve seen on the command line */
+static BOOL g_fanDutyGiven  = FALSE;  /* --fan-duty seen on the command line  */
+/* the word that goes into /tmp/exstar_fan.mode for the curve in force */
+#define FAN_CURVE_NAME()                                                \
+    (fanCurveName[g_fanCurve == FANCURVE_PID ? 3                        \
+                  : g_fanCurve == FANCURVE_MANUAL ? 4 : g_fanCurve])
 
 /* Step test (--scanner-fan learn): the duty points the fan is walked
  * through, how long each is held, and what the derived floor is made of.
@@ -9173,7 +10102,7 @@ static int g_fanCalApply  = -1;       /* -1 keep the state that was there,
                                        * 0 measure only, 1 always apply     */
 
 /* remote one-liners (single quotes only inside, wrapped in double
- * quotes by runSsh) */
+ * quotes by runSsh). The paths they quote are the block above SCAN_TELE_CMD. */
 static const char FAN_GETPID_CMD[] = "pidof app_tx2";
 static const char FAN_MAPS_CMD[]   = "cat /proc/$(pidof app_tx2)/maps";
 static const char FAN_HW_CMD[]     =
@@ -9184,6 +10113,7 @@ static const char FAN_HW_CMD[]     =
  * measured should not have to say so again on every apply */
 static const char FAN_CAL_GET_CMD[] =
     "echo CAL=$(cat /tmp/exstar_fan.cal 2>/dev/null)";
+static const char FAN_PLOOP_CMD[] = FAN_PLOOP_EXPR;
 static const char FAN_INFO_CMD[]   =
     "echo PID=$(pidof app_tx2); "
     "echo SZ=$(wc -c < " SCAN_APP " 2>/dev/null); "
@@ -9196,7 +10126,24 @@ static const char FAN_INFO_CMD[]   =
     "then echo on; else echo off; fi); "
     "echo MODE=$(cat /tmp/exstar_fan.mode 2>/dev/null); "
     "echo CAL=$(cat /tmp/exstar_fan.cal 2>/dev/null); "
-    "echo KICKS=$(cat /tmp/exstar_fan.kicks 2>/dev/null)";
+    "echo KICKS=$(cat /tmp/exstar_fan.kicks 2>/dev/null); "
+    /* the persistent mode, in the two states the card has to keep apart: armed
+     * for the next boot, and running right now. Armed without running is the
+     * normal state after `stop` (docs/scanner-fan-control.md). PAPP is the
+     * app_tx2 hash the install recorded, so a vendor update that wiped the
+     * launcher, or one that did not, is visible instead of assumed. */
+    "echo PERSIST=$(if [ -f " FAN_INITD " ] && "
+    "grep -q '^" FAN_LMARK "' " FAN_INITD " 2>/dev/null && "
+    "[ -f " FAN_PAYLOAD_DIR "/enabled ]; then echo on; else echo off; fi); "
+    "echo PLOOP=" FAN_PLOOP_KEY "; "
+    "echo PSTATE=$(cat " FAN_PAYLOAD_DIR "/state 2>/dev/null); "
+    "echo PAPP=$(sed -n 's/^app_tx2=//p' " FAN_PAYLOAD_DIR
+    "/install.info 2>/dev/null); "
+    /* `uninstall` leaves the payload on purpose (the calibration and the log are
+     * the user's), so "nothing installed" and "nothing armed, files kept" are
+     * different answers and the card must not blur them. */
+    "echo PDIR=$(if [ -d " FAN_PAYLOAD_DIR " ]; then echo yes; else echo no; fi)";
+typedef char fanInfoFits[(sizeof FAN_INFO_CMD < SSH_CMD_CAP) ? 1 : -1];
 static const char FAN_PULL_CMD[]      = "base64 " SCAN_APP;
 static const char FAN_WRITE_TMPL[]    =
     "base64 -d > /tmp/exstar_mem.bin && dd if=/tmp/exstar_mem.bin "
@@ -9216,7 +10163,9 @@ static const char FAN_LOOP_STOP_CMD[] =
     "if [ -f /tmp/exstar_fan.pid ]; then "
     "kill $(cat /tmp/exstar_fan.pid) 2>/dev/null; "
     "rm -f /tmp/exstar_fan.pid; fi; "
-    "rm -f /tmp/exstar_fan.mode; rm -f /tmp/exstar_fan.cal.prog; echo STOPPED";
+    "rm -f /tmp/exstar_fan.mode; rm -f /tmp/exstar_fan.cal.prog; "
+    "rm -f /tmp/exstar_fan.state; rm -f /tmp/exstar_fan.rev; "
+    "echo STOPPED";
 static const char FAN_WPIPE_CMD[]     =
     "base64 -d > /tmp/exstar_fan.sh && chmod +x /tmp/exstar_fan.sh "
     "&& echo WROTE";
@@ -9225,6 +10174,7 @@ static const char FAN_WPIPE_CMD[]     =
  * means *this* floor is too low, not some floor from before a reboot */
 static const char FAN_LAUNCH_CMD[]    =
     "rm -f /tmp/exstar_fan.kicks; rm -f /tmp/exstar_fan.cal.prog; "
+    "rm -f /tmp/exstar_fan.state; "
     "(setsid nohup /tmp/exstar_fan.sh >/dev/null 2>&1 </dev/null & "
     "echo LAUNCHED) || (nohup /tmp/exstar_fan.sh >/dev/null 2>&1 "
     "</dev/null & echo LAUNCHED)";
@@ -9242,12 +10192,41 @@ static const char FAN_CAL_SAVE_TMPL[]   =
     "echo KICK=%d MARG=%d FLOOR=%d RPM=%d > /tmp/exstar_fan.cal && "
     "cat /tmp/exstar_fan.cal";
 
+/* ---- the persistent mode: how the three files get to the scanner -----
+ * The same three the boot matrix was measured with, staged in tmpfs and
+ * installed by the installer's own hand:
+ *
+ *   tools\fan\fand.sh        -> /userdata/exstar/fan/fand   (the loop)
+ *   tools\fan\S06exstar-fan  -> /etc/init.d/S06exstar-fan    (boot launcher)
+ *   tools\fan\faninst.sh     -> runs the install, from /tmp/exstar.fand
+ *
+ * The compiled path and the hand-tested path are the same bytes by design: what
+ * boots is what docs/scanner-fan-control.md describes, and
+ * `cmp` of the device's file against tools\fan is the release check.
+ */
+
+/* one staged file, answered with the size it landed with. The count is the
+ * check: a transfer cut short is exactly the failure that turns into a device
+ * that boots differently, and `sh -n` does not catch it - it passes on a
+ * zero-byte file (measured on the scanner, 2026-11-30). */
+static const char FAN_STAGE_MK_CMD[] = "mkdir -p " FAN_STAGE_DIR;
+static const char FAN_STAGE_PUT_TMPL[] =
+    "base64 -d > " FAN_STAGE_DIR "/%s && chmod 755 " FAN_STAGE_DIR "/%s"
+    " && echo WROTE=$(wc -c < " FAN_STAGE_DIR "/%s)";
+static const char FANINST_CMD_TMPL[] =
+    "sh " FAN_STAGE_DIR "/faninst %s 2>&1";
+/* stop the installed loop without removing anything: the mode stays armed, so
+ * this is "hand the fan back now", not "remove the mode". Same command the
+ * installer runs before its gate. */
+static const char FAN_PSTOP_CMD[] =
+    "FAND_DIR=" FAN_PAYLOAD_DIR " sh " FAN_PAYLOAD_DIR "/fand stop 2>&1";
+
 /* ---- the one shell loop behind every mode (RAM only) --------------
  * Same transport and same guarantees for all four shapes: a script in
  * /tmp, duty to /dev/hwmon/pwm1, nothing on flash, reboot = vendor curve.
  *
  * The loop is built around the measured fan, not around a generic curve
- * (docs/research/fan-calibration-2026-11-29.md): the duty never leaves
+ * (docs/scanner-fan-control.md): the duty never leaves
  * [MIN,MAX] while attached, the temperature is filtered (EMA, ~4 ticks),
  * the duty moves by at most S per tick (SLEW per second) and it always
  * starts from the duty that is on the node right now, so attaching or
@@ -9284,7 +10263,7 @@ static const char FAN_CAL_SAVE_TMPL[]   =
  *           cycle - see the anti-stall paragraph below).
  *
  * TGT is both the setpoint and the start of the curve, FULL is where the
- * curve reaches MAX, so the two numbers the Smart Fan policy holds are the
+ * curve reaches MAX, so the two numbers the Silent Fan policy holds are the
  * two ends of the same line the trim works around.
  *
  * The anti-stall kick, and why it is shaped the way it is. Measured on the
@@ -9306,13 +10285,19 @@ static const char FAN_CAL_SAVE_TMPL[]   =
  * the card says exactly that. After five of them the loop stops trying and
  * simply holds MAX, because at that point the fan is not coming back and the
  * SoC needs whatever air it can still get.
+ *
+ * And nothing in here cuts the vendor. A duty on the node that this loop did
+ * not write itself is app_tx2 asking for its own duty, so the loop holds one
+ * PWM above that for as long as the vendor keeps writing, and the measured
+ * floor only takes over after --fan-release ms of silence. Until the vendor
+ * has been heard from at all, the loop writes nothing.
  */
 static int fanBuildLoopScript(char *buf, int cap)
 {
     char slp[32];
     int  poll = g_fanPoll;
     int  duty = g_fanDutyPct * 255 / 100;
-    int  slew, tgt, trim, ktick, ztick, kick, runrpm;
+    int  slew, tgt, trim, ktick, ztick, kick, runrpm, rel, dmin, hld;
     const char *mode;
 
     if (poll < 100) poll = 100;
@@ -9323,13 +10308,21 @@ static int fanBuildLoopScript(char *buf, int cap)
      * slower, which is a big part of why the fan sat stalled at the floor
      * long enough to heat up and then got handed a huge duty. */
     wsprintfA(slp, "%d.%03d", poll / 1000, poll % 1000);
-    if (duty < g_fanMin) duty = g_fanMin;
+    /* A typed duty (manual, fixed) is clamped only to the node's own range:
+     * asking what the fan does at 20 % - or where it stops turning - is the
+     * question the card's field exists to answer, and the anti-stall rescue is
+     * what keeps it safe at or above the measured floor. Clamping a typed 20 %
+     * up to the floor made the field say one number and the fan do another. */
+    if (duty < 0) duty = 0;
     if (duty > g_fanMax) duty = g_fanMax;
+    if (duty < g_fanMin && g_fanCurve != FANCURVE_MANUAL
+        && g_fanCurve != FANCURVE_FIXED)
+        duty = g_fanMin;
 
-    mode = fanCurveName[g_fanCurve == FANCURVE_PID ? 3 : g_fanCurve];
+    mode = FAN_CURVE_NAME();
     /* TGT is both the PID setpoint and the start of the feed-forward
      * curve; FULL is where the curve reaches MAX. */
-    tgt  = g_fanCurve == FANCURVE_PID ? g_fanTarget : g_fanStart;
+    tgt  = FAN_HOLD_CURVE();
     slew = g_fanSlew * poll / 1000;
     if (slew < 1) slew = 1;
     trim = (g_fanMax - g_fanMin) * 1000 / 5;   /* integral authority */
@@ -9346,6 +10339,35 @@ static int fanBuildLoopScript(char *buf, int cap)
     if (ktick < 10) ktick = 10;
     ztick = g_fanStall / poll;
     if (ztick < 2) ztick = 2;
+    /* hand-over and release, in ticks. app_tx2 writes its own duty to this same
+     * node about once a second and the last writer wins, so a loop that simply
+     * imposed a quiet floor was fighting that write five times a second: seen at
+     * 20 ms resolution, the fan accelerated to 2 300 rpm and coasted back to
+     * 1 650 once a second, forever - which is the "it tries to stop and then
+     * speeds up again" that a floor below the vendor's idle produces on its own.
+     * So the loop reads the node, counts a duty in it that it did not write
+     * itself as the vendor's request, and holds one PWM above that for as long
+     * as the vendor keeps writing; only after REL ms of silence does the
+     * measured floor take over, through the usual slew. The same patience is the
+     * hand-over: the loop writes nothing until it has heard the vendor, so
+     * attaching never stops a running fan and never starts a stopped one with a
+     * kick. The pump this replaces is measured in
+     * docs/scanner-fan-control.md. */
+    rel = (g_fanRel + poll - 1) / poll;
+    if (rel < 3)
+        rel = 3;
+    /* the seeded duty is compared against the floor the loop itself holds to:
+     * a typed duty may start below it, a curve may not */
+    dmin = (g_fanCurve == FANCURVE_MANUAL || g_fanCurve == FANCURVE_FIXED)
+           ? 0 : g_fanMin;
+    /* how many 40 ms re-assertions fit in one tick. Only manual uses them:
+     * app_tx2 writes its own duty to the node about once a second and last
+     * writer wins, so while a hand-typed number is far from the vendor's
+     * (a quiet 51 against its 102) a window of up to POLL milliseconds at the
+     * vendor's value is long enough to kick the fan - a flutter once a second
+     * that is exactly the "starts, then stops" sound. 40 ms is shorter than
+     * the fan can answer (measured: under 5 % tach change in 200 ms). */
+    hld = poll / 40;
 
     /* busybox `sleep 0.2` may be integer-only -> fall back to usleep
      * (microseconds); the loop uses $SI $SLP or usleep $USLP */
@@ -9359,10 +10381,14 @@ static int fanBuildLoopScript(char *buf, int cap)
         "PIDF=/tmp/exstar_fan.pid\n"
         "RPMF=/dev/hwmon/fan1_input\n"
         "KF=/tmp/exstar_fan.kicks\n"
+        "REV=/tmp/exstar_fan.rev\n"
         "MODE=%s\nTGT=%d\nFULL=%d\nMIN=%d\nMAX=%d\nDUTY=%d\n"
         "KP=%d\nKI=%d\nKD=%d\nTRIM=%d\nS=%d\nPOLL=%d\nSLP=%s\nUSLP=%d\n"
-        "RUN=%d\nSTALL=%d\nKICKD=%d\nKICKT=%d\n"
+        "RUN=%d\nSTALL=%d\nKICKD=%d\nKICKT=%d\nREL=%d\nDMIN=%d\nHLD=%d\n"
         "SI=sleep; $SI $SLP 2>/dev/null || SI=usleep\n"
+        "# a manual duty is re-asserted between the ticks (see HLD): without\n"
+        "# usleep there is no way to do that, and the tick is what it is.\n"
+        "command -v usleep >/dev/null 2>&1 || HLD=0\n"
         "# rescue: restart a fan the tachometer says is standing still. The\n"
         "# duty alone is not enough - app_tx2 writes its own duty to this node\n"
         "# every 0.8 s, and a standing fan held at 255/255 with a write every\n"
@@ -9381,7 +10407,7 @@ static int fanBuildLoopScript(char *buf, int cap)
         "    J=0\n"
         "    while [ \"$J\" -lt \"$KICKT\" ]; do\n"
         "        echo \"$KICKD\" > \"$PWM\" 2>/dev/null\n"
-        "        if [ $((J % 15)) -eq 0 ]; then\n"
+        "        if [ $((J %% 15)) -eq 0 ]; then\n"
         "            R=$(cat \"$RPMF\" 2>/dev/null)\n"
         "            case \"$R\" in ''|*[!0-9]*) R=0 ;; esac\n"
         "            [ \"$R\" -ge \"$RUN\" ] && break\n"
@@ -9391,36 +10417,115 @@ static int fanBuildLoopScript(char *buf, int cap)
         "    done\n"
         "}\n"
         "echo $$ > \"$PIDF\"\n"
+        "echo shared-node > \"$REV\" 2>/dev/null\n"
         "N=$(cat \"$KF\" 2>/dev/null); case \"$N\" in ''|*[!0-9]*) N=0;; esac\n"
         "Z=0\n"
-        "MD=$MIN; [ \"$MODE\" = fixed ] && MD=$DUTY\n"
-        "echo \"$MODE $TGT $FULL $MD\" > \"$MODEF\"\n"
+        "# <mode> <hold> <full> <floor> <duty>: the card reads this "
+        "file, and --scanner-fan duty rewrites the last field\n"
+        "echo \"$MODE $TGT $FULL $MIN $DUTY\" > \"$MODEF\"\n"
         "D=$(cat \"$PWM\" 2>/dev/null)\n"
         "case \"$D\" in ''|*[!0-9]*) D=$(cat \"$STATE\" 2>/dev/null);; esac\n"
         "case \"$D\" in ''|*[!0-9]*) D=$MIN;; esac\n"
-        "[ \"$D\" -lt \"$MIN\" ] && D=$MIN\n"
+        "[ \"$D\" -lt \"$DMIN\" ] && D=$DMIN\n"
         "[ \"$D\" -gt \"$MAX\" ] && D=$MAX\n"
         "I=0\n"
         "TF=; TP=\n"
+        "# V = the duty the vendor last asked for, VN = ticks since it spoke,\n"
+        "# H = hand-over: write nothing until the vendor has been heard from\n"
+        "V=0\nVN=0\nHT=0\nH=1\n"
         "while :; do\n"
+        "# the node is shared with app_tx2: a duty in it that we did not write\n"
+        "# is the vendor's own request, and it knows about heat we cannot see\n"
+        "  C=$(cat \"$PWM\" 2>/dev/null)\n"
+        "  case \"$C\" in ''|*[!0-9]*) C= ;; esac\n"
+        "  if [ -n \"$C\" ] && [ \"$C\" != \"$D\" ]; then\n"
+        "    VN=0\n"
+        "    [ \"$C\" -gt \"$V\" ] && V=$C\n"
+        "    H=0\n"
+        "  fi\n"
+        "  if [ \"$H\" = 1 ]; then\n"
+        "    HT=$((HT + 1))\n"
+        "    if [ \"$HT\" -ge \"$REL\" ]; then H=0; V=$D; fi\n"
+        "    if [ \"$H\" = 1 ]; then\n"
+        "      if [ \"$SI\" = usleep ]; then usleep \"$USLP\"; "
+        "else sleep \"$SLP\"; fi\n"
+        "      continue\n"
+        "    fi\n"
+        "  fi\n"
+        "# F = the floor for this tick, and it is recomputed before anything else:\n"
+        "# the mode file is re-read every tick, so --scanner-fan duty (or a hand edit\n"
+        "# of that file) moves what the loop holds within one poll, and the slew below\n"
+        "# does the easing. Nothing else can write the node, so this stays the only\n"
+        "# writer besides app_tx2 itself.\n"
+        "  M=$(cat \"$MODEF\" 2>/dev/null)\n"
+        "  set -- $M\n"
+        "  if [ -n \"$1\" ] && [ \"$2\" -gt 99 ] 2>/dev/null && [ \"$3\" -gt \"$2\" ] 2>/dev/null \\\n"
+        "     && [ \"$4\" -ge 0 ] 2>/dev/null && [ \"$4\" -le \"$MAX\" ] 2>/dev/null; then\n"
+        "    MODE=$1; TGT=$2; FULL=$3; MIN=$4\n"
+        "    if [ \"$5\" -ge 0 ] 2>/dev/null && [ \"$5\" -le \"$MAX\" ] 2>/dev/null; then\n"
+        "      DUTY=$5\n"
+        "    fi\n"
+        "  fi\n"
         "  T=$(cat \"$TEMP\" 2>/dev/null)\n"
         "  case \"$T\" in ''|*[!0-9]*) T= ;; esac\n"
+        "  TD=\n"
         "  if [ -n \"$T\" ]; then\n"
-        "    if [ -z \"$TF\" ]; then TF=$T; TP=$T; "
-        "else TF=$((TF + (T - TF) / 4)); fi\n"
+        "    if [ -z \"$TF\" ]; then TF=$T; TP=$T; else TF=$((TF + (T - TF) / 4)); fi\n"
         "    TD=$(((TF + 50) / 100))\n"
+        "  fi\n"
+        "# MNL = a duty somebody typed is in charge right now. It is in charge while\n"
+        "# the SoC stays at or below the hold temperature; above it the curve\n"
+        "# out-ranks the typed number, so a manual duty can never become a way to\n"
+        "# leave the machine warm by accident.\n"
+        "  MNL=0\n"
+        "  if [ \"$MODE\" = manual ] && [ -n \"$TD\" ] && [ \"$TD\" -le \"$TGT\" ]; then\n"
+        "    MNL=1\n"
+        "  fi\n"
+        "# The node is shared with app_tx2 and a manual duty is the one case where we\n"
+        "# do not chase it: while the typed duty holds, F is the typed duty and the\n"
+        "# vendor's own write is ignored (that write is what made a quiet floor pump\n"
+        "# 1650 <-> 2300 rpm once a second).\n"
+        "# Otherwise, and while the fan is under the curve, we ask for one PWM above\n"
+        "# the duty the vendor last asked for: never below it, and one above so that\n"
+        "# its next write is still seen as a change. Only after REL ms of silence does\n"
+        "# the measured floor take over, through the usual slew.\n"
+        "  F=$MIN\n"
+        "  if [ \"$MNL\" = 1 ]; then\n"
+        "    F=$DUTY\n"
+        "  elif [ \"$MODE\" = manual ] || [ \"$MODE\" = fixed ]; then\n"
+        "    F=$DUTY\n"
+        "    if [ \"$V\" -gt \"$F\" ]; then\n"
+        "      F=$((V + 1))\n"
+        "      [ \"$F\" -gt \"$MAX\" ] && F=$MAX\n"
+        "    fi\n"
+        "  elif [ \"$MODE\" = pid ] || [ \"$MODE\" = auto ]; then\n"
+        "    if [ \"$V\" -gt 0 ]; then\n"
+        "      if [ \"$VN\" -ge \"$REL\" ] && [ \"$V\" -lt \"$MAX\" ]; then\n"
+        "        V=0\n"
+        "        VN=0\n"
+        "      else\n"
+        "        VN=$((VN + 1))\n"
+        "      fi\n"
+        "    fi\n"
+        "    if [ \"$V\" -gt \"$F\" ]; then\n"
+        "      F=$((V + 1))\n"
+        "      [ \"$F\" -gt \"$MAX\" ] && F=$MAX\n"
+        "    fi\n"
+        "  fi\n"
+        "  [ \"$F\" -gt \"$MAX\" ] && F=$MAX\n"
+        "  if [ -n \"$TD\" ]; then\n"
         "    if [ \"$MODE\" = fixed ]; then\n"
         "      OUT=$DUTY\n"
         "    elif [ \"$MODE\" = off ]; then\n"
         "      OUT=$MIN\n"
         "    else\n"
         "      if [ \"$TD\" -le \"$TGT\" ]; then\n"
-        "        BASE=$MIN\n"
+        "        BASE=$F\n"
         "      elif [ \"$TD\" -ge \"$FULL\" ]; then\n"
         "        BASE=$MAX\n"
         "      else\n"
-        "        BASE=$((MIN + (MAX - MIN) * (TD - TGT) "
-        "/ (FULL - TGT)))\n"
+        "        BASE=$F\n"
+        "        [ \"$MIN\" -gt \"$BASE\" ] && BASE=$MIN\n"
         "      fi\n"
         "      if [ \"$MODE\" = pid ]; then\n"
         "        E=$((TD - TGT))\n"
@@ -9438,20 +10543,34 @@ static int fanBuildLoopScript(char *buf, int cap)
         "        OUT=$BASE\n"
         "      fi\n"
         "    fi\n"
-        "    [ \"$OUT\" -lt \"$MIN\" ] && OUT=$MIN\n"
+        "    [ \"$OUT\" -lt \"$F\" ] && OUT=$F\n"
         "    [ \"$OUT\" -gt \"$MAX\" ] && OUT=$MAX\n"
+        "# the slew: the node never sees a step, only the ramp. Up fast when the SoC\n"
+        "# is hot, down at the same gentle rate whatever the reason was.\n"
         "    S2=$S\n"
         "    [ \"$TD\" -ge \"$FULL\" ] && S2=$((S * 3))\n"
         "    [ \"$TD\" -ge $((FULL + 50)) ] && S2=$((S * 8))\n"
         "    [ \"$OUT\" -gt $((D + S2)) ] && OUT=$((D + S2))\n"
         "    [ \"$OUT\" -lt $((D - S2)) ] && OUT=$((D - S2))\n"
-        "    [ \"$OUT\" -lt \"$MIN\" ] && OUT=$MIN\n"
+        "# the floor is applied before the slew, never after it: a floor raised\n"
+        "# by a hand-typed duty or by a vendor write is a target the ramp reaches\n"
+        "# in S PWM steps, not a lid that lifts the duty in one tick.\n"
         "    [ \"$OUT\" -gt \"$MAX\" ] && OUT=$MAX\n"
-        "    if [ \"$RUN\" -gt 0 ]; then\n"
+        "# a manual duty below the floor is not rescued: a fan standing still at a\n"
+        "# typed 20 %% is the reading that was asked for, not a fault. At or above\n"
+        "# the floor the loop itself would never go under, a stopped fan is not an\n"
+        "# answer - it is the lock a low duty leaves behind, and the typed number\n"
+        "# has to beat it. Above the hold temperature the curve is back in charge,\n"
+        "# and so is the rescue.\n"
+        "    SKIP=0\n"
+        "    if [ \"$MNL\" = 1 ] && [ \"$DUTY\" -lt \"$MIN\" ]; then\n"
+        "      SKIP=1\n"
+        "      Z=0\n"
+        "    fi\n"
+        "    if [ \"$RUN\" -gt 0 ] && [ \"$SKIP\" = 0 ]; then\n"
         "      R=$(cat \"$RPMF\" 2>/dev/null)\n"
         "      case \"$R\" in ''|*[!0-9]*) R= ;; esac\n"
-        "      if [ -z \"$R\" ]; then Z=0; "
-        "elif [ \"$R\" -lt \"$RUN\" ]; then Z=$((Z + 1)); else Z=0; fi\n"
+        "      if [ -z \"$R\" ]; then Z=0; elif [ \"$R\" -lt \"$RUN\" ]; then Z=$((Z + 1)); else Z=0; fi\n"
         "      if [ \"$Z\" -ge \"$STALL\" ]; then\n"
         "        Z=0\n"
         "        if [ \"$N\" -lt 5 ]; then\n"
@@ -9468,12 +10587,25 @@ static int fanBuildLoopScript(char *buf, int cap)
         "    echo \"$OUT\" > \"$STATE\" 2>/dev/null\n"
         "    D=$OUT; TP=$TF\n"
         "  fi\n"
-        "  if [ \"$SI\" = usleep ]; then usleep \"$USLP\"; "
-        "else sleep \"$SLP\"; fi\n"
+        "# a hand-typed duty is held against app_tx2 between ticks instead of\n"
+        "# sleeping the whole tick: the vendor's write lands somewhere in that\n"
+        "# gap, and up to 200 ms of its number is long enough for the fan to\n"
+        "# answer - the flutter once a second. The node is read before each\n"
+        "# rewrite, so a write only happens when it really was overwritten.\n"
+        "  if [ \"$MODE\" = manual ] && [ \"$HLD\" -gt 0 ]; then\n"
+        "    K=$HLD\n"
+        "    while [ \"$K\" -gt 0 ]; do\n"
+        "      usleep 40000\n"
+        "      C2=$(cat \"$PWM\" 2>/dev/null)\n"
+        "      case \"$C2\" in ''|*[!0-9]*) C2=$OUT ;; esac\n"
+        "      [ \"$C2\" != \"$OUT\" ] && echo \"$OUT\" > \"$PWM\" 2>/dev/null\n"
+        "      K=$((K - 1))\n"
+        "    done\n"
+        "  elif [ \"$SI\" = usleep ]; then usleep \"$USLP\"; else sleep \"$SLP\"; fi\n"
         "done\n",
         mode, tgt, g_fanFull, g_fanMin, g_fanMax, duty,
         g_fanKp, g_fanKi, g_fanKd, trim, slew, poll, slp, poll * 1000,
-        runrpm, ztick, kick, ktick);
+        runrpm, ztick, kick, ktick, rel, dmin, hld);
 }
 
 /* ---- in-process A64 loop (memhook mode) --------------------------
@@ -9535,39 +10667,8 @@ static DWORD fanGetLE32(const unsigned char *p)
     return (DWORD) p[0] | ((DWORD) p[1] << 8) | ((DWORD) p[2] << 16)
            | ((DWORD) p[3] << 24);
 }
-static DWORD fanGetLE64(const unsigned char *p)
-{
-    return (DWORD) p[4] | ((DWORD) p[5] << 8) | ((DWORD) p[6] << 16)
-           | ((DWORD) p[7] << 24); /* low half of a 64-bit value  */
-}
 
-/* hex helpers for od output (" 71 a4 00 71\n") */
-static const char *fanHexTok(const char *p, DWORD *v)
-{
-    while (*p && *p != ' ' && *p != '\r' && *p != '\n') p++;
-    while (*p == ' ' || *p == '\r' || *p == '\n') p++;
-    if (!*p) return NULL;
-    *v = (DWORD) strtoul(p, NULL, 16);
-    while (*p && *p != ' ' && *p != '\r' && *p != '\n') p++;
-    return p;
-}
-static int fanParseHexAll(const char *s, DWORD *v, int max)
-{
-    int n = 0;
-    DWORD x = 0;
-    const char *p = s;
-    while (*p == ' ' || *p == '\r' || *p == '\n') p++;
-    while (n < max && *p && *p != ' ' && *p != '\r' && *p != '\n') {
-        char c = *p;
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
-              || (c >= 'A' && c <= 'F'))) { p++; continue; }
-        x = 0;
-        p = fanHexTok(p - 1, &x);
-        if (!p) break;
-        v[n++] = x;
-    }
-    return n;
-}
+/* encode bytes as space-separated lowercase hex (" 71 a4 00 71\n") */
 static int fanHexBytes(const unsigned char *b, int len, char *hex, int cap)
 {
     static const char *T = "0123456789abcdef";
@@ -9649,36 +10750,6 @@ static BOOL fanMapAt(const char *maps, unsigned long long va, char *perm, int ca
     return FALSE;
 }
 
-/* file offset -> virtual address via ELF64 program headers */
-static BOOL fanMap2Va(const unsigned char *elf, int len, unsigned long long off,
-                      unsigned long long *va)
-{
-    unsigned long long phoff;
-    unsigned short phentsize, phnum, i;
-    if (len < 64 || memcmp(elf, "\x7F" "ELF", 4) != 0 || elf[4] != 2) return FALSE;
-    memcpy(&phoff, elf + 32, 8);
-    memcpy(&phentsize, elf + 54, 2);
-    memcpy(&phnum, elf + 56, 2);
-    if (phentsize < 56 || !phnum) return FALSE;
-    for (i = 0; i < phnum; i++) {
-        const unsigned char *e = elf + phoff + (size_t) i * phentsize;
-        unsigned int type;
-        unsigned long long o, v;
-        if (e + 56 > elf + len) return FALSE;
-        memcpy(&type, e, 4);
-        memcpy(&o, e + 8, 8);
-        memcpy(&v, e + 16, 8);
-        if (type == 1 /* PT_LOAD */ && off >= o && off < o + 0x40000000ULL) {
-            /* p_filesz boundary check needs p_filesz (offset 32) */
-            unsigned long long fsz;
-            memcpy(&fsz, e + 32, 8);
-            if (off < o + fsz) { *va = v + (off - o); return TRUE; }
-        }
-    }
-    (void) len;
-    return FALSE;
-}
-
 /* snapshot file: "<8hex fileoff> <len> <hex bytes>" per line, one
  * per saved RAM region (local only, next to the tool's state)     */
 static BOOL fanSnapPath(char *path, int cap, const char *verb)
@@ -9747,27 +10818,39 @@ static int fanSnapLoad(char offs[3][16], int lens[3],
 
 /* read `count` bytes of process RAM at file offset `foff`; needs the
  * app base; returns byte count or -1 */
-static int fanReadRam(const wchar_t *ask, const wchar_t *kh, const char *pid,
+static int fanReadRam(const wchar_t *kh, const char *pid,
                       unsigned long long base, unsigned long long foff,
                       unsigned char *outb, int count)
 {
     char cmd[512], rout[4096];
-    DWORD words[128];
-    int i, n;
+    int n = 0;
+    const char *p;
     unsigned long long va = base + foff;
     if (count % 4 || count > 512 || !base) return -1;
-    wsprintfA(cmd, FAN_READ_TMPL, pid, va, count);
-    if (runSsh(ask, kh, cmd, NULL, rout, sizeof rout, 10000) != 0) return -1;
-    n = fanParseHexAll(rout, words, count / 4);
-    if (n * 4 != count) {
-        /* od may split words differently; fall back to byte parse  */
-        n = fanParseHexAll(rout, words, 128);
-        if (n * 4 != count) return -2;
+    /* _snprintf, not wsprintfA: a process base is 64-bit and user32's
+     * wsprintf reads a DWORD for %llu, so the dd skip would land in a
+     * low-32 garbage page - EIO, and a silent one */
+    _snprintf(cmd, sizeof cmd, FAN_READ_TMPL, pid, va, count);
+    if (runSsh(kh, cmd, NULL, rout, sizeof rout, 10000) != 0) return -1;
+    /* the template asks od for -tx1, which prints ONE BYTE PER TOKEN. The
+     * word-wise fanParseHexAll here before read the first token as words[0]
+     * and answered n*4==count on coincidence - every read "succeeded" with
+     * the first byte zero-extended, which is how a hook word came back as
+     * 0x0000009b. Read the bytes the template actually emits */
+    p = rout;
+    while (n < count) {
+        char *q;
+        unsigned long v;
+        while (*p && !isxdigit(*p)) p++;
+        if (!*p) break;
+        v = strtoul(p, &q, 16);
+        if (q == p) break;
+        outb[n++] = (unsigned char) v;
+        p = q;
     }
-    for (i = 0; i < count / 4; i++) fanPutLE32(outb + i * 4, words[i]);
-    return count;
+    return n == count ? count : -2;
 }
-static BOOL fanWriteRam(const wchar_t *ask, const wchar_t *kh, const char *pid,
+static BOOL fanWriteRam(const wchar_t *kh, const char *pid,
                         unsigned long long base, unsigned long long foff,
                         const unsigned char *data, int len)
 {
@@ -9779,8 +10862,8 @@ static BOOL fanWriteRam(const wchar_t *ask, const wchar_t *kh, const char *pid,
     b64 = (char *) malloc(len * 4 / 3 + 8);
     if (!b64) return FALSE;
     b64Encode(data, len, b64, len * 4 / 3 + 8);
-    wsprintfA(cmd, FAN_WRITE_TMPL, pid, va);
-    rc = runSsh(ask, kh, cmd, b64, rout, sizeof rout, 15000);
+    _snprintf(cmd, sizeof cmd, FAN_WRITE_TMPL, pid, va);
+    rc = runSsh(kh, cmd, b64, rout, sizeof rout, 15000);
     free(b64);
     return rc == 0 && strstr(rout, "WR") != NULL;
 }
@@ -9807,9 +10890,20 @@ static void fanShowHw(const char *out)
 }
 
 /* ---- apply: shell-pid -------------------------------------------- */
-static int fanApplyShell(const wchar_t *ask, const wchar_t *kh)
+/* defined with the persistent verbs, below: a RAM loop and the installed loop
+ * are two controllers for one duty, and apply is the one that has to say what
+ * it does about that */
+static void fanStopPersistent(const wchar_t *kh,
+                              char *out, int cap);
+
+static int fanApplyShell(const wchar_t *kh)
 {
-    char script[4096], b64[8192], rout[1024], out[1024];
+    /* the loop script carries its reasoning as shell comments, because
+     * /tmp/exstar_fan.sh is the file a person cats over ssh - it is ~8.6 KB of
+     * script and comments now, so the buffer is sized for that with room for
+     * more reasoning, and the failure below says what it needed rather than
+     * just "no" */
+    char script[16384], b64[24576], rout[1024], out[1024];
     int n;
 
     /* A floor that was measured on this scanner beats the compiled one: the
@@ -9821,7 +10915,7 @@ static int fanApplyShell(const wchar_t *ask, const wchar_t *kh)
         const char *q;
         int f = 0;
 
-        if (runSsh(ask, kh, FAN_CAL_GET_CMD, NULL, rout, sizeof rout,
+        if (runSsh(kh, FAN_CAL_GET_CMD, NULL, rout, sizeof rout,
                    8000) == 0 && (q = strstr(rout, "FLOOR=")) != NULL)
             f = atoi(q + 6);
         if (f >= FAN_STALL_DUTY && f <= g_fanMax && f != g_fanMin) {
@@ -9834,26 +10928,39 @@ static int fanApplyShell(const wchar_t *ask, const wchar_t *kh)
                    FAN_STALL_DUTY, g_fanMin);
     }
 
-    /* replace an existing loop (its state file keeps continuity) */
-    runSsh(ask, kh, FAN_LOOP_STOP_CMD, NULL, rout, sizeof rout, 8000);
+    /* replace an existing loop (its state file keeps continuity), and hand over
+     * from the installed loop first if that one is holding the fan */
+    fanStopPersistent(kh, rout, sizeof rout);
+    runSsh(kh, FAN_LOOP_STOP_CMD, NULL, rout, sizeof rout, 8000);
 
     n = fanBuildLoopScript(script, sizeof script);
-    if (n <= 0 || n >= (int) sizeof script) {
-        printf("  the loop script does not fit its buffer\n");
+    if (n < 0 || n >= (int) sizeof script) {
+        if (n < 0)
+            printf("  the loop script does not fit its buffer (more than"
+                   " %d bytes needed)\n", (int) sizeof script);
+        else
+            printf("  the loop script does not fit its buffer (%d bytes"
+                   " needed, %d available)\n", n, (int) sizeof script);
         return 1;
     }
     b64Encode((unsigned char *) script, n, b64, sizeof b64);
-    if (runSsh(ask, kh, FAN_WPIPE_CMD, b64, rout, sizeof rout, 10000) != 0
+    if (runSsh(kh, FAN_WPIPE_CMD, b64, rout, sizeof rout, 10000) != 0
         || !strstr(rout, "WROTE")) {
         printf("  could not upload the loop script\n");
         return 1;
     }
-    if (runSsh(ask, kh, FAN_LAUNCH_CMD, NULL, rout, sizeof rout, 8000) != 0
+    if (runSsh(kh, FAN_LAUNCH_CMD, NULL, rout, sizeof rout, 8000) != 0
         || !strstr(rout, "LAUNCHED")) {
         printf("  could not launch the loop\n");
         return 1;
     }
-    if (g_fanCurve == FANCURVE_FIXED)
+    if (g_fanCurve == FANCURVE_MANUAL)
+        printf("  loop launched (manual: %d %% = %d/255 held while the "
+               "SoC stays at or below %.1f C, the curve adds above "
+               " that, slew %d/s, poll %d ms)\n",
+               g_fanDutyPct, g_fanDutyPct * 255 / 100,
+               FAN_HOLD_CURVE() / 10.0, g_fanSlew, g_fanPoll);
+    else if (g_fanCurve == FANCURVE_FIXED)
         printf("  loop launched (fixed: %d %% = %d/255, slew %d/s, poll "
                "%d ms)\n", g_fanDutyPct, g_fanDutyPct * 255 / 100,
                g_fanSlew, g_fanPoll);
@@ -9868,16 +10975,368 @@ static int fanApplyShell(const wchar_t *ask, const wchar_t *kh)
     else
         printf("  loop launched (pid: %.1f C = %d/255 up to %.1f C = "
                "%d/255, trim Kp %d Ki %d Kd %d, slew %d/s, poll %d ms)\n",
-               (g_fanCurve == FANCURVE_PID ? g_fanTarget : g_fanStart)
-                   / 10.0,
+               FAN_HOLD_CURVE() / 10.0,
                g_fanMin, g_fanFull / 10.0, g_fanMax, g_fanKp, g_fanKi,
                g_fanKd, g_fanSlew, g_fanPoll);
     Sleep(3000);
-    runSsh(ask, kh, FAN_LOOP_STAT_CMD, NULL, out, sizeof out, 8000);
+    runSsh(kh, FAN_LOOP_STAT_CMD, NULL, out, sizeof out, 8000);
     printf("  %s\n", out);
-    runSsh(ask, kh, FAN_HW_CMD, NULL, out, sizeof out, 8000);
+    runSsh(kh, FAN_HW_CMD, NULL, out, sizeof out, 8000);
     fanShowHw(out);
     printf("  stop: --scanner-fan stop   (rollback = reboot)\n");
+    return 0;
+}
+
+/* ---- the persistent mode: install, uninstall, purge -------------------
+ *
+ * Every one of these runs the device-side installer's own verb with the
+ * installer's own bytes: tools\fan\faninst.sh is embedded in this exe
+ * (build.ps1 -> RCDATA) and staged to /tmp/exstar.fand, so `--scanner-fan
+ * install` here and the hand-run `sh /tmp/exstar.fand/faninst install` are the
+ * same program, in the
+ * same order: check, write the payload, gate, arm, then the launcher. Nothing on
+ * this side decides any of that - the compiled path was not written to be a
+ * second opinion about what was booted four times with a deliberately broken
+ * payload, it is a way to reach it.
+ */
+
+/* one embedded file -> FAN_STAGE_DIR/<name>, with the size the device answers
+ * with compared against the bytes we had. A partial upload stops the install:
+ * the installer would refuse a zero-byte file but accept a shorter one that
+ * still parses, and `sh -n` passing on zero bytes is a fact measured here, not
+ * assumed. */
+static int fanStageFile(const wchar_t *kh,
+                        LPCWSTR resName, const char *name)
+{
+    /* 64 KB: the loop is 48 KB of shell and comments today, and these files
+     * grow by adding reasoning, which is what they are for */
+    char txt[65536], rout[512], cmd[512];
+    char *b64;
+    int n, need, got;
+    const char *q;
+
+    n = resourceData(resName, txt, (int) sizeof txt);
+    if (n <= 0) {
+        printf("  this exe carries no %s payload%s\n", name,
+               n < 0 ? " (the embedded file outgrew its buffer)" : "");
+        return 1;
+    }
+    need = n * 4 / 3 + 16;
+    b64 = (char *) malloc((size_t) need);
+    if (!b64) {
+        printf("  out of memory staging %s\n", name);
+        return 1;
+    }
+    if (b64Encode((unsigned char *) txt, n, b64, need) < 0) {
+        printf("  could not encode %s\n", name);
+        free(b64);
+        return 1;
+    }
+    wsprintfA(cmd, FAN_STAGE_PUT_TMPL, name, name, name);
+    if (runSsh(kh, cmd, b64, rout, sizeof rout, 40000) != 0
+        || !(q = strstr(rout, "WROTE="))) {
+        printf("  could not upload %s to the scanner\n", name);
+        free(b64);
+        return 1;
+    }
+    while (*q && (*q < '0' || *q > '9'))
+        q++;
+    got = atoi(q);
+    if (got != n) {
+        printf("  %s landed as %d bytes, we sent %d: stopping rather than"
+               " installing over a partial transfer\n", name, got, n);
+        free(b64);
+        return 1;
+    }
+    printf("  staged %s/%s (%d bytes)\n", FAN_STAGE_DIR, name, n);
+    free(b64);
+    return 0;
+}
+
+/* The line the card carries, and the update notice that belongs with it.
+ *
+ * `persistent` says what happens at the next boot, `active` says who holds the
+ * fan right now. They are deliberately not one switch: armed-and-stopped is a
+ * normal state after `stop` and a single word would have to lie about one of
+ * them (docs/scanner-fan-control.md).
+ *
+ * "since when" is not printed as a date: this machine has no RTC, so
+ * install.info records uptime. Showing a date from a clock that resets to 1970
+ * on every boot would be the kind of number nobody measured. */
+static void fanShowPersistent(const char *info)
+{
+    char per[16], lp[16], st[32], papp[128], sha[128], dir[16];
+    int armed, live;
+
+    if (!scKV(info, "PERSIST=", per))
+        return;                       /* no answer, or an older scanner */
+    armed = (per[0] == 'o' && per[1] == 'n');
+    live = scKV(info, "PLOOP=", lp) && lp[0] == 'o' && lp[1] == 'n';
+
+    if (!armed) {
+        printf("  persistent: no (RAM only - a reboot gives the fan back to"
+               " the vendor)\n");
+        if (scKV(info, "PDIR=", dir) && dir[0] == 'y')
+            printf("            %s is kept: conf, logs and the calibration, for"
+                   " a reinstall\n", FAN_PAYLOAD_DIR);
+        return;
+    }
+    printf("  persistent: yes, %s", live ? "active" : "not running");
+    if (live && scKV(info, "PSTATE=", st) && st[0])
+        printf(" (holding %s/255)", st);
+    printf("\n");
+    /* The launcher lives in rootfs and a vendor update writes rootfs, so "did
+     * the update take it?" is exactly the question the recorded hash answers
+     * instead of a guess. This is the CLI form of the amber Reinstall. */
+    if (scKV(info, "PAPP=", papp) && scKV(info, "SHA=", sha)
+        && papp[0] && strlen(sha) >= 16 && strncmp(papp, sha, strlen(sha)) != 0) {
+        printf("  update: app_tx2 is %.8s... now, this was installed against"
+               " %.8s...\n"
+               "            a vendor update wipes the launcher and boots the"
+               " scanner stock; the\n"
+               "            calibration in %s survived it."
+               " Re-install to put the mode back\n",
+               sha, papp, FAN_PAYLOAD_DIR);
+    }
+}
+
+/* ---- apply and the loop that boots ----------------
+ * The persistent loop is not this loop: it has its own pid file, and it treats a
+ * node that moved under it as a vendor write and corrects it. So a RAM loop
+ * started beside it does not add to it - the two fight for one duty, and the
+ * fight is exactly what the first boot test showed the gate measuring wrong.
+ * Stopping it is reversible and says so: the mode stays armed, so a reboot
+ * brings it back, which is the difference between "hand me the fan for this
+ * session" and "remove the mode". */
+static void fanStopPersistent(const wchar_t *kh,
+                              char *out, int cap)
+{
+    if (runSsh(kh, FAN_PLOOP_CMD, NULL, out, cap, 8000) != 0
+        || !(out[0] == 'o' && out[1] == 'n'))
+        return;
+    printf("  the persistent loop holds the fan now: stopping it for this"
+           " session (it stays\n"
+           "  armed, so the next reboot brings it back;"
+           " --scanner-fan uninstall removes it)\n");
+    runSsh(kh, FAN_PSTOP_CMD, NULL, out, cap, 15000);
+    printf("  %s\n", out);
+}
+
+static int fanInstallPersistent(const wchar_t *kh)
+{
+    char cmd[512], out[8192], info[1024], v[32], pid[32], sz[32];
+    int r;
+
+    /* step 1 of the design: verify, and record what was verified. This is the
+     * last place a wrong machine can still be caught, so the scanner says who
+     * it is instead of the ip standing in for that. */
+    if (runSsh(kh, FAN_INFO_CMD, NULL, info, sizeof info, 15000) != 0) {
+        printf("  scanner not reachable\n");
+        return 1;
+    }
+    scKV(info, "PID=", pid);
+    scKV(info, "SZ=", sz);
+    printf("  app_tx2 pid=%s size=%s\n", pid, sz);
+    fanShowPersistent(info);
+
+    /* two loops of ours on one node: the RAM loop is the one this exe can start,
+     * so it is the one to clean up first. The persistent loop is handled below by
+     * the installer, which stops it to run the gate. */
+    if (scKV(info, "LOOP=", v) && v[0] == 'o' && v[1] == 'n') {
+        printf("  a RAM loop is running: stopping it (the installed loop takes"
+               " the fan after the gate)\n");
+        runSsh(kh, FAN_LOOP_STOP_CMD, NULL, out, sizeof out, 8000);
+    }
+
+    if (runSsh(kh, FAN_STAGE_MK_CMD, NULL, out, sizeof out, 8000) != 0) {
+        printf("  scanner not reachable\n");
+        return 1;
+    }
+    if (fanStageFile(kh, L"FAND", "fand")
+        || fanStageFile(kh, L"FAN_LAUNCHER", "S06exstar-fan")
+        || fanStageFile(kh, L"FANINST", "faninst"))
+        return 1;
+
+    /* the installer's output is the report, not a status code: it names the step
+     * it is in, prints the gate's own measurement - including the loop's measured
+     * tick, which is 23-25 ms on this machine and a stuck loop says something
+     * else - and exits 2 when the self-test refused, the one case where the
+     * payload is written and nothing in /etc is. */
+    printf("  install: the loop's self-test runs on the scanner now (~30 s)."
+           " The fan goes to\n  full for it, and the vendor holds it while it"
+           " runs.\n");
+    wsprintfA(cmd, FANINST_CMD_TMPL, "install");
+    r = runSsh(kh, cmd, NULL, out, sizeof out, 180000);
+    printf("  %s", out);
+    if (out[0] && out[strlen(out) - 1] != '\n')
+        printf("\n");
+    if (r == 2) {
+        printf("  NOT armed: the loop failed its own self-test, so nothing was"
+               " written to\n  /etc and the enable flag is gone. The fan stays"
+               " with the vendor, at boot and\n  after it. The lines above say"
+               " what it measured.\n");
+        return 1;
+    }
+    if (r != 0) {
+        printf("  install stopped with rc=%d: nothing was attempted twice, and"
+               " the step it\n  named is the step it stopped at.\n", r);
+        return 1;
+    }
+    /* the gate leaves the duty at full and the loop eases down at its own slew,
+     * so a reading taken here is the test's number and not the machine's. Wait
+     * it out - 255 down to ~103 at 20/s is about 7 s - because the read-out is
+     * only worth having if it says what the fan will sit at. */
+    printf("  letting the loop settle after the gate... ");
+    fflush(stdout);
+    Sleep(12000);
+    if (runSsh(kh, FAN_INFO_CMD, NULL, info, sizeof info, 15000) == 0)
+        fanShowPersistent(info);
+    runSsh(kh, FAN_HW_CMD, NULL, out, sizeof out, 8000);
+    fanShowHw(out);
+    printf("  this survives the reboot now. Roll it back with"
+           " --scanner-fan uninstall\n"
+           "  (leaves the calibration), or --scanner-fan purge to remove"
+           " everything\n");
+    return 0;
+}
+
+/* uninstall and purge: the installer's verb, with the installer re-staged (tmpfs
+ * is gone after a reboot, and a copy an older exe left in /tmp must not be what
+ * deletes files from flash).
+ *
+ * `purge` is the only verb that removes the calibration and there is no dialog
+ * to ask in on the CLI: typing the word is the confirmation, so the record is
+ * printed first - what you are about to delete, in the machine's own words. */
+static int fanInstallerVerb(const wchar_t *kh,
+                            const char *verb, DWORD timeoutMs)
+{
+    char cmd[512], out[8192], info[1024], v[16];
+    int r;
+
+    if (runSsh(kh, FAN_STAGE_MK_CMD, NULL, out, sizeof out, 8000) != 0) {
+        printf("  scanner not reachable\n");
+        return 1;
+    }
+    if (fanStageFile(kh, L"FANINST", "faninst"))
+        return 1;
+    if (strcmp(verb, "purge") == 0) {
+        wsprintfA(cmd, FANINST_CMD_TMPL, "status");
+        if (runSsh(kh, cmd, NULL, out, sizeof out, 30000) == 0) {
+            printf("  this is what purge removes:\n");
+            printf("  %s", out);
+            if (out[0] && out[strlen(out) - 1] != '\n')
+                printf("\n");
+        }
+    }
+    wsprintfA(cmd, FANINST_CMD_TMPL, verb);
+    r = runSsh(kh, cmd, NULL, out, sizeof out, timeoutMs);
+    printf("  %s", out);
+    if (out[0] && out[strlen(out) - 1] != '\n')
+        printf("\n");
+    if (r != 0) {
+        printf("  %s stopped with rc=%d\n", verb, r);
+        return 1;
+    }
+    /* the proof is the same question as before: is the fan ours at boot, and is
+     * a loop of ours holding it now. The vendor takes the node within a second of
+     * the loop dying, so what the scanner says a moment later is the answer. */
+    if (runSsh(kh, FAN_INFO_CMD, NULL, info, sizeof info, 15000) == 0) {
+        fanShowPersistent(info);
+        /* the two loops are independent, and `uninstall` speaks only of the one
+         * that boots: a RAM loop from this session keeps the fan until `stop`.
+         * Saying it is the difference between a quiet fan and a mystery. */
+        if (scKV(info, "LOOP=", v) && v[0] == 'o' && v[1] == 'n')
+            printf("  and a RAM loop of this session is still running: it holds"
+                   " the fan until\n"
+                   "  --scanner-fan stop or a reboot\n");
+        runSsh(kh, FAN_HW_CMD, NULL, out, sizeof out, 8000);
+        fanShowHw(out);
+    }
+    return 0;
+}
+
+/* --scanner-fan duty: move what a running loop holds without restarting it.
+ * The loop re-reads /tmp/exstar_fan.mode on every tick and eases to whatever
+ * it says, so a duty typed into the card reaches the fan within one poll and
+ * through the same slew as everything else - not after a stop/upload/launch
+ * round trip, and never as a step. Nothing here touches the node directly: the
+ * loop keeps owning it, --fan-release tracking included, and a reboot still
+ * hands the fan back to the vendor.
+ *
+ * The verb also carries the mode word, because that is the other half of what
+ * the card's manual switch does: giving a number means manual, giving
+ * --fan-curve pid means the Silent Fan policy again, and both are one line in
+ * the same file, so leaving manual costs no restart either. Without
+ * --fan-duty the number the loop already holds is kept. */
+static int fanSetDuty(const wchar_t *kh)
+{
+    char cmd[512], out[512], line[64], dv[16], *q;
+    int  duty = g_fanDutyPct * 255 / 100, n;
+
+    if (g_fanDutyGiven && (g_fanDutyPct < 0 || g_fanDutyPct > 100)) {
+        printf("--fan-duty must be 0..100 percent\n");
+        return 2;
+    }
+    if (g_fanDutyGiven)
+        wsprintfA(dv, "%d", duty);
+    else
+        lstrcpyA(dv, "$5");            /* whatever the loop holds today      */
+    /* no quotes inside: the command travels to the remote shell inside one
+     * double-quoted argument (see runSsh), and the mode file is ours, so its
+     * fields are plain words */
+    wsprintfA(cmd,
+        "M=$(cat /tmp/exstar_fan.mode 2>/dev/null); set -- $M; "
+        "P=; if [ -f /tmp/exstar_fan.pid ]; then "
+        "kill -0 $(cat /tmp/exstar_fan.pid) 2>/dev/null && P=1; fi; "
+        "if [ x$4 = x ] || [ x$P = x ]; then echo NOLOOP; exit 0; fi; "
+        "echo %s $2 $3 $4 %s > /tmp/exstar_fan.mode; "
+        "echo SET=$(cat /tmp/exstar_fan.mode)", FAN_CURVE_NAME(), dv);
+    if (runSsh(kh, cmd, NULL, out, sizeof out, 8000) != 0) {
+        printf("  scanner not reachable\n");
+        return 1;
+    }
+    if (strstr(out, "NOLOOP")) {
+        char pl[16];
+
+        /* "no loop" and "not our loop" are different answers, and the card's
+         * typed duty needs the right one: the loop that boots with the scanner
+         * holds the fan and reads /userdata/exstar/fan/conf, so a mode file
+         * written to /tmp would sit there unread and the duty read-out would
+         * say a number the fan was never asked for. */
+        if (runSsh(kh, FAN_PLOOP_CMD, NULL, pl, sizeof pl, 8000) == 0
+            && pl[0] == 'o' && pl[1] == 'n') {
+            printf("  no loop of this session holds the fan, but the one that"
+                   " boots with it does:\n"
+                   "  it reads /userdata/exstar/fan/conf, so a duty written to"
+                   " /tmp would\n"
+                   "  sit there unread. Take the fan for this session first\n"
+                   "  (that stops the installed loop and leaves it armed for"
+                   " the next boot):\n"
+                   "    --scanner-fan apply --fan-curve manual --fan-duty %d\n",
+                   g_fanDutyPct);
+            return 1;
+        }
+        printf("  no loop is holding the fan: apply first, e.g.\n"
+               "    --scanner-fan apply --fan-curve manual --fan-duty %d\n",
+               g_fanDutyPct);
+        return 1;
+    }
+    if ((q = strstr(out, "SET=")) != NULL) {
+        n = (int) strcspn(q + 4, "\r\n");
+        if (n > 40)
+            n = 40;
+        memcpy(line, q + 4, (size_t) n);
+        line[n] = 0;
+        if (g_fanDutyGiven)
+            printf("  the loop now holds %d/255 (%d %%), mode file: %s\n"
+                   "  it ramps there through its slew; above the hold"
+                   " temperature the curve out-ranks the duty\n",
+                   duty, g_fanDutyPct, line);
+        else
+            printf("  the loop is on the %s curve again, mode file: %s\n"
+                   "  it eases off the typed duty through its slew\n",
+                   FAN_CURVE_NAME(), line);
+    }
     return 0;
 }
 
@@ -9891,8 +11350,493 @@ static void fanTok(const char *s, char *tok, int cap)
     tok[n] = 0;
 }
 
+/* ---- the control-law patch (option D): patch, unpatch, arm, disarm ------
+ *
+ * Two halves of one mechanism, the on-disk swap and the in-RAM write
+ * (docs/scanner-fan-control.md, "The control-law module"):
+ *
+ *   the swap  - tools\fan\fanpatch.sh, staged like faninst and run under the
+ *               same name: exact-sha gate, .orig backup first, atomic mv. The
+ *               file-side decisions (what a refusal looks like, why the backup
+ *               comes before the staging) are in that script, hand-tested on
+ *               the device against a copy of the binary;
+ *   the arm   - three bytes in .bss of the RUNNING process through
+ *               /proc/<pid>/mem: magic 'E', want, cur. exec zeroes .bss, so
+ *               every start of app_tx2 and every reboot is unarmed again, and
+ *               unarmed means the factory curve, byte for byte. The arm is
+ *               intent, never residue.
+ *
+ * A patched file that is never armed IS the vendor; an armed process that
+ * dies takes its arm to the grave. Nothing here needs a cleanup it cannot
+ * describe.
+ *
+ * The offsets and words below (FANP_HOOK_OFF, FANP_STATE_OFF, FANP_HOOK_W0,
+ * FANP_HOOK_W1, FANP_MAGIC) are defined above, next to the poll that reads
+ * the same words; fanpatch.sh embeds its own copy, and tools/fan_check_patch.py
+ * fails if any of them drifts from what tools/fan_patch_build.py derives from
+ * the factory image.
+ */
+
+static const char FANPATCH_CMD_TMPL[] =
+    "sh " FAN_STAGE_DIR "/fanpatch %s 2>&1";
+
+/* the live app_tx2, its code base and the hook word as the CPU sees it.
+ * 0 = no process we could even talk about: reading the hook is the cheapest
+ * proof that the code page is readable through /proc/mem, which is the same
+ * proof the arm needs before it writes. `why` says which step it was - the
+ * four of them fail differently and the user can only act on the right one */
+static unsigned long long fanPatchLive(const wchar_t *kh,
+                                       char *pidTok, int pidCap, DWORD *hook,
+                                       const char **why)
+{
+    char pid[64], maps[4096], buf[8];
+    unsigned long long base;
+
+    if (runSsh(kh, FAN_GETPID_CMD, NULL, pid, sizeof pid, 8000) != 0) {
+        *why = "scanner not reachable";
+        return 0;
+    }
+    fanTok(pid, pidTok, pidCap);
+    if (!pidTok[0] || !isdigit(pidTok[0])) {
+        *why = "app_tx2 is not running";
+        return 0;
+    }
+    if (runSsh(kh, FAN_MAPS_CMD, NULL, maps, sizeof maps, 10000) != 0) {
+        *why = "cannot read /proc/<pid>/maps";
+        return 0;
+    }
+    base = fanMapsBase(maps);
+    if (!base) {
+        *why = "no executable app_tx2 mapping in maps";
+        return 0;
+    }
+    if (fanReadRam(kh, pidTok, base, FANP_HOOK_OFF,
+                   (unsigned char *) buf, 4) != 4) {
+        *why = "the code page is not readable through /proc/<pid>/mem";
+        return 0;
+    }
+    *hook = fanGetLE32((const unsigned char *) buf);
+    return base;
+}
+
+/* the status|check verbs need nothing checked here; `unpatch` runs under the
+ * script's own gate, but a process armed right now keeps holding the fan with
+ * code the file no longer carries until it restarts - that is survivable
+ * (.bss and all), and it is the kind of number the user should see before,
+ * not after */
+static void fanPatchWarnArmed(const wchar_t *kh)
+{
+    char pidTok[32], st[8];
+    DWORD hook;
+    const char *why = "";
+    unsigned long long base = fanPatchLive(kh, pidTok, sizeof pidTok,
+                                           &hook, &why);
+
+    if (!base || hook != FANP_HOOK_W1)
+        return;
+    if (fanReadRam(kh, pidTok, base, FANP_STATE_OFF,
+                   (unsigned char *) st, 4) == 4
+        && (unsigned char) st[0] == FANP_MAGIC)
+        printf("  warning: the running app is armed and scaling the law from"
+               " %d %% idle.\n  The file goes factory now and the RAM goes"
+               " factory with the next start;\n"
+               "  --scanner-fan disarm stops the hold without waiting for"
+               " it\n", (unsigned char) st[1]);
+}
+
+static int fanPatchVerb(const wchar_t *kh,
+                        const char *verb, DWORD timeoutMs)
+{
+    char cmd[512], out[8192];
+    int r;
+
+    if (runSsh(kh, FAN_STAGE_MK_CMD, NULL, out, sizeof out, 8000) != 0) {
+        printf("  scanner not reachable\n");
+        return 1;
+    }
+    if (fanStageFile(kh, L"FANPATCH", "fanpatch"))
+        return 1;
+    /* persist-on installs the launcher that calls `rearm` at boot, and that
+     * launcher is staged here, next to the helper: a promise whose caller is
+     * not on the device is exactly the half-promise this build exists to stop
+     * telling. No other verb needs it, so no other verb pays for the transfer */
+    if (strncmp(verb, "persist on", 10) == 0
+        && fanStageFile(kh, L"FAN_LAUNCHER", "S06exstar-fan"))
+        return 1;
+    if (strcmp(verb, "unpatch") == 0)
+        fanPatchWarnArmed(kh);
+    /* snprintf, not the old wsprintfA: the verb is always a literal here and
+     * vb carries only an int, but an unchecked formatter in a function that
+     * every write verb passes through is the same trap that killed the ON
+     * dialog on 2026-12-01 - and the compiler cannot warn about wsprintfA */
+    snprintf(cmd, sizeof cmd, FANPATCH_CMD_TMPL, verb);
+    r = runSsh(kh, cmd, NULL, out, sizeof out, timeoutMs);
+    printf("  %s", out);
+    if (out[0] && out[strlen(out) - 1] != '\n')
+        printf("\n");
+    if (r != 0) {
+        printf("  %s stopped with rc=%d\n", verb, r);
+        return 1;
+    }
+    if (strcmp(verb, "patch") == 0)
+        printf("  the swap belongs to the NEXT start of app_tx2, and the app"
+               " running now keeps\n  its own code: the vendor restarts it only"
+               " by rebooting the scanner, so"
+               "\n  --scanner-fan live is what writes the same bytes into the"
+               " process that is\n  already up. A patched file that is never"
+               " armed runs the factory curve, byte"
+               "\n  for byte (--scanner-fan arm --fan-duty N)\n");
+    if (strcmp(verb, "unpatch") == 0) {
+        /* the file is factory, so there is nothing for a re-arm to point at:"
+         * the promise goes with the law it described */
+        cfgSaveFanModule(FALSE);
+        printf("  a boot leaves the fan to the vendor now, and this PC will not"
+               " arm anything here\n");
+    }
+    runSsh(kh, FAN_HW_CMD, NULL, out, sizeof out, 8000);
+    fanShowHw(out);
+    return 0;
+}
+
+/* The three bytes, written once and read back once: magic, the idle duty to
+ * hold, and where the rotor stands now so the first tick eases from the real
+ * number. This is the whole of what the module does to a running process, and
+ * two callers need it word for word - the CLI's arm, and the poll that puts the
+ * arm back after a start of app_tx2. Nothing here decides whether to arm: a
+ * caller that has not checked the hook word has no business calling this, and
+ * one that has will report `why` in its own words.
+ * 0 = armed and read back, 1 = it did not happen, and then `why` is a whole
+ * sentence the caller can print as it stands */
+static int fanArmBytes(const wchar_t *kh, const char *pid,
+                       unsigned long long base, int want, int cur,
+                       const char **why)
+{
+    unsigned char st[4], back[4];
+
+    if (want < FAN_IDLE_MIN || want > FAN_LAW_FLOOR) {
+        *why = "the idle duty is outside the band this build was measured for;"
+               " nothing was armed";
+        return 1;
+    }
+    if (cur < 0 || cur > 100)
+        cur = 100;              /* never start easing from a bogus floor */
+    st[0] = (unsigned char) FANP_MAGIC;
+    st[1] = (unsigned char) want;
+    st[2] = (unsigned char) cur;
+    if (!fanWriteRam(kh, pid, base, FANP_STATE_OFF, st, 3)) {
+        *why = "the write to /proc/mem failed; nothing was armed";
+        return 1;
+    }
+    if (fanReadRam(kh, pid, base, FANP_STATE_OFF, back, 4) != 4
+        || back[0] != (unsigned char) FANP_MAGIC
+        || back[1] != (unsigned char) want) {
+        *why = "the state does not read back as written - the arm did not land";
+        return 1;
+    }
+    return 0;
+}
+
+/* the arm is the rehearsal's three bytes: magic, want, and cur read from the
+ * node itself, so the first tick eases from where the fan actually stands.
+ * The ramp is the cave's (+-8 per vendor tick), not ours to hurry */
+static int fanPatchArm(const wchar_t *kh)
+{
+    char pidTok[32], info[1024], hw[256], v[16];
+    DWORD hook;
+    const char *why = "";
+    unsigned long long base;
+    int want, cur, pwm;
+
+    if (!g_fanDutyGiven) {
+        printf("  arm needs the idle duty you mean:\n"
+               "    --scanner-fan arm --fan-duty 25\n");
+        return 2;
+    }
+    /* the one argument the module takes, in the law's own unit: the duty it
+     * holds while the vendor's still asks for its floor. The band is not
+     * decoration - below it the fan of this model was measured not to start
+     * from a standstill, and above FAN_LAW_FLOOR there is nothing left to
+     * scale, the answer would be the stock curve with extra steps */
+    if (g_fanDutyPct < FAN_IDLE_MIN || g_fanDutyPct > FAN_LAW_FLOOR) {
+        printf("--fan-duty for arm is the IDLE duty in percent, %d..%d"
+               " (%d is what this machine was measured at).\n"
+               "  Below %d the fan of this model was measured not to start"
+               " reliably; above %d\n  our law is the stock law, so there"
+               " would be nothing to arm\n",
+               FAN_IDLE_MIN, FAN_LAW_FLOOR, FAN_IDLE_DEFAULT, FAN_IDLE_MIN,
+               FAN_LAW_FLOOR);
+        return 2;
+    }
+    want = g_fanDutyPct;
+    /* two controllers, one node: the rehearsal proved a single writer. The
+     * cave will not refuse a race - it will just keep writing while a loop
+     * keeps "correcting" it - so the guard lives here instead */
+    if (runSsh(kh, FAN_INFO_CMD, NULL, info, sizeof info, 15000) != 0) {
+        printf("  scanner not reachable\n");
+        return 1;
+    }
+    if ((scKV(info, "LOOP=", v) && v[0] == 'o' && v[1] == 'n')
+        || (scKV(info, "PLOOP=", v) && v[0] == 'o' && v[1] == 'n')) {
+        printf("  one of our shell loops holds the fan right now. Stop it first"
+               " (--scanner-fan\n"
+               "  stop, or uninstall for the one that boots): the cave and a"
+               " loop are two\n"
+               "  writers for one duty, which is the fight this option exists"
+               " to end\n");
+        return 2;
+    }
+    base = fanPatchLive(kh, pidTok, sizeof pidTok, &hook, &why);
+    if (!base) {
+        printf("  cannot arm: %s (the arm is a RAM write; until the app runs"
+               " again\n  with a readable page, the fan is the vendor's or"
+               " nobody's)\n", why);
+        return 1;
+    }
+    if (hook == FANP_HOOK_W0) {
+        printf("  the running app is factory code (hook 0x%08x): the swap on"
+               " disk takes effect\n  at the NEXT start of app_tx2, and the"
+               " vendor's own restart is a reboot.\n"
+               "  Nothing was armed\n", hook);
+        return 2;
+    }
+    if (hook != FANP_HOOK_W1) {
+        printf("  the hook word in RAM is 0x%08x - neither factory nor this"
+               " patch. Refusing\n  to arm over an unknown byte at the call"
+               " site\n", hook);
+        return 2;
+    }
+    if (runSsh(kh, FAN_HW_CMD, NULL, hw, sizeof hw, 8000) != 0
+        || !fanVal(hw, "PWM", v, sizeof v)) {
+        printf("  cannot read /dev/hwmon/pwm1 to start the ramp from\n");
+        return 1;
+    }
+    cur = atoi(v);
+    if (cur < 0 || cur > 255)
+        cur = 255;                    /* never start easing from a bogus floor */
+    /* the node answers in pwm, the state speaks the law's percent: 255 is the
+     * law's own 100 %, so the first tick eases from where the rotor really
+     * stands instead of from a number two units off */
+    pwm = cur;
+    cur = pwm * 100 / FAN_LAW_SCALE;
+    if (fanArmBytes(kh, pidTok, base, want, cur, &why) != 0) {
+        printf("  %s\n", why);
+        return 1;
+    }
+    /* what was armed is what the switch will arm: the card's header names this
+     * number, so a hand arm leaves the same trace the card's own ON leaves */
+    g_fanWantPct = g_fanDutyPct;
+    cfgSaveFanDuty(g_fanDutyPct);
+    cfgSaveFanModule(TRUE);
+    printf("  armed: pid=%s want=%d %% idle from cur=%d %% (node %d/255); the"
+           " cave\n  eases +%d/-%d %% per vendor tick and reaches 100 %% where"
+           " the stock law does\n"
+           "  the state lives in .bss: every start of app_tx2 and every reboot"
+           " is unarmed\n  again (= the factory curve). This PC will arm it"
+           " again when it sees the\n  app start; for a boot with no PC,"
+           " --scanner-fan persist-on --fan-duty %d\n  writes the intent on the"
+           " scanner itself and installs the boot caller that\n  acts on it"
+           " (--scanner-fan disarm hands the fan back now either way)\n",
+           pidTok, want, cur, pwm, FANP_STEP_UP, FANP_STEP_DOWN, want);
+    return 0;
+}
+
+/* magic=0 is the whole of it: on the next vendor tick the cave calls the
+ * original curve again, and the curve re-writes the node by itself within
+ * about a second (the rehearsal watched it happen: back to 102 in one tick) */
+static int fanPatchDisarm(const wchar_t *kh)
+{
+    char pidTok[32], st[8], off = 0;
+    DWORD hook;
+    const char *why = "";
+    unsigned long long base;
+
+    base = fanPatchLive(kh, pidTok, sizeof pidTok, &hook, &why);
+    if (!base) {
+        printf("  %s - nothing is armed that outlives it: the state is .bss\n",
+               why);
+        return strcmp(why, "scanner not reachable") == 0 ? 1 : 0;
+    }
+    if (hook != FANP_HOOK_W1) {
+        printf("  the running app is not the patched code (hook 0x%08x): the"
+               " vendor curve owns\n  the fan already\n", hook);
+        cfgSaveFanModule(FALSE);
+        return 0;
+    }
+    if (fanReadRam(kh, pidTok, base, FANP_STATE_OFF,
+                   (unsigned char *) st, 4) != 4) {
+        printf("  cannot read the state; refusing to guess\n");
+        return 1;
+    }
+    if ((unsigned char) st[0] != FANP_MAGIC) {
+        printf("  already unarmed (magic=0x%02x): the fan follows the vendor"
+               " curve\n", (unsigned char) st[0]);
+        /* disarm means "I do not want the module holding this fan", so the
+         * promise to re-arm goes with it - otherwise the next poll would put
+         * back exactly what this verb was just asked to take away */
+        cfgSaveFanModule(FALSE);
+        return 0;
+    }
+    if (!fanWriteRam(kh, pidTok, base, FANP_STATE_OFF,
+                     (unsigned char *) &off, 1)) {
+        printf("  the write to /proc/%s/mem failed; still armed at %d/255\n",
+               pidTok, (unsigned char) st[1]);
+        return 1;
+    }
+    if (fanReadRam(kh, pidTok, base, FANP_STATE_OFF,
+                   (unsigned char *) st, 4) != 4 || (unsigned char) st[0]) {
+        printf("  the magic does not read back as zero - the cave may still be"
+               " armed\n");
+        return 1;
+    }
+    cfgSaveFanModule(FALSE);
+    printf("  disarmed: the vendor's curve takes the node again within one"
+           " tick\n  this PC will not arm it again (the intent is off);"
+           " --scanner-fan arm does\n");
+    return 0;
+}
+
+/* Keeping the promise: a start of app_tx2 takes the armed state with it.
+ *
+ * .bss is zeroed by exec, so the magic byte the cave reads is gone and the
+ * patched law runs the vendor's numbers again. For a machine nobody is looking
+ * at that is the right default; it is not what this switch said. The user turned
+ * the module on and has not turned it off, so when the poll finds the patched
+ * hook in the running app, no state behind it, and an ini that still wants the
+ * module, it writes the three bytes back - the same write the CLI's arm does,
+ * and nothing else.
+ *
+ * What keeps this from becoming a controller nobody asked for:
+ *  - only while the switch's own intent says on, the same flag that OFF clears;
+ *  - only when the hook word in RAM is ours, read again immediately before the
+ *    write: this never puts code into a process, and never writes state behind a
+ *    law we have not just looked at;
+ *  - never while one of our shell loops holds the node: two writers for one duty
+ *    is the exact fight the patched law exists to end;
+ *  - never while a card action runs (that action owns the device right now);
+ *  - at most three tries per pid, twenty seconds apart. A poll that hammered a
+ *    refusing write every five seconds would be a fault of its own.
+ * Every re-arm is one line in the journal. A fan that changes its speed on its
+ * own is precisely the thing a person should not have to notice by ear and then
+ * explain to themselves. */
+static void scanFanAutoArm(void)
+{
+    static char  armedPid[32];      /* armed by us since this start of the app */
+    static char  triedPid[32];      /* the pid our failures belong to          */
+    static int   lastWant = -1;     /* the poll's want the run before this one */
+    static int   fails;
+    static ULONGLONG nextAt;
+    wchar_t ask[MAX_PATH + 40], kh[MAX_PATH + 40];
+    char pidTok[32], hw[256], v[16], ps[16];
+    wchar_t jrn[220];
+    DWORD hook = 0;
+    const char *why = "";
+    unsigned long long base;
+    ULONGLONG now = GetTickCount64();
+    int want, cur;
+    BOOL armed;
+
+    if (g_fanModuleOn != 1 || g_scTaskOn)
+        return;
+    /* the ini is the whole truth about the intent, and an `arm`/`disarm` from
+     * a terminal is ANOTHER process writing it: a GUI that kept the flag only
+     * in memory would re-arm the very thing the user had just disarmed by
+     * hand, and for this tool "I disarmed it" is a promise about the fan. So
+     * the intent is re-read on the way to every write (one small file read
+     * here, where a write costs an ssh round trip anyway). */
+    if (!cfgFanIntentLive()) {
+        g_fanModuleOn = 0;            /* an external disarm won; obey it */
+        return;
+    }
+    /* the snapshot answers "is there anything to do" cheaply, before ssh */
+    scCs();
+    snprintf(ps, sizeof ps, "%d", g_sc.pid);
+    /* An armed state the poll no longer sees belonged to an app instance
+     * that is gone - and a reboot hands the fresh app_tx2 the SAME pid it
+     * handed the last one (boot allocations are nearly deterministic here),
+     * so every throttle keyed on that pid has to die with the instance.
+     * Without this the second reboot in a row would break the re-arming
+     * promise in silence, which is the one thing this function exists for. */
+    if (lastWant >= 0 && g_sc.fanArmWant < 0) {
+        armedPid[0] = 0;
+        triedPid[0] = 0;
+        fails = 0;
+        nextAt = 0;
+    }
+    lastWant = g_sc.fanArmWant;
+    armed = (g_sc.fanPatch == 1 && g_sc.fanRam == 1 && g_sc.fanArmWant < 0
+             && g_sc.fanLoop != 1 && g_sc.fanPloop != 1 && g_sc.pid > 0);
+    scUnc();
+    if (!armed)
+        return;
+    /* armed by us during this very start of the app, and the poll has not
+     * caught up yet: the write is done, the next poll will show it */
+    if (armedPid[0] && !lstrcmpA(armedPid, ps))
+        return;
+    if (now < nextAt)
+        return;
+    if (fails >= 3 && !lstrcmpA(triedPid, ps))
+        return;                   /* this process has refused us often enough */
+    if (!sshPrep(ask, kh))
+        return;
+    /* re-read, never trust the five-second-old answer for a write: the pid, its
+     * base and the hook word itself */
+    base = fanPatchLive(kh, pidTok, (int) sizeof pidTok, &hook, &why);
+    if (!base || hook != FANP_HOOK_W1) {
+        lstrcpynA(triedPid, ps, (int) sizeof triedPid);
+        if (base)
+            why = "the hook word in RAM is not this patch's";
+        fails++;
+        nextAt = GetTickCount64() + 20000;
+        swprintf(jrn, 220, L"Silent Fan could not re-arm after the app"
+                           L" started \x00b7 %.90S", why);
+        scanJournal(jrn, 3);
+        sshDone(ask);
+        return;
+    }
+    /* cur from the node, so the ramp starts where the rotor stands. A pwm we
+     * cannot read or cannot parse is answered with 100, never with the 0 an
+     * atoi on garbage would hand back: easing up from a floor two digits
+     * below the rotor's real place is a lurch the fan did not earn */
+    if (runSsh(kh, FAN_HW_CMD, NULL, hw, sizeof hw, 8000) != 0
+        || !fanVal(hw, "PWM", v, sizeof v)
+        || !isdigit((unsigned char) v[0]))
+        cur = 100;
+    else {
+        cur = atoi(v) * 100 / FAN_LAW_SCALE;
+        if (cur < 0)
+            cur = 0;
+        if (cur > 100)
+            cur = 100;
+    }
+    want = scFanWantedPct();
+    /* one writer at a time, checked again now: between the first look and
+     * this write sit three ssh round trips, and a card action started in
+     * that window owns the device, not the poll */
+    if (g_scTaskOn)
+        return;
+    if (fanArmBytes(kh, pidTok, base, want, cur, &why) != 0) {
+        lstrcpynA(triedPid, pidTok, (int) sizeof triedPid);
+        fails++;
+        nextAt = GetTickCount64() + 20000;
+        swprintf(jrn, 220, L"Silent Fan could not re-arm at %d %% idle \x00b7"
+                           L" %.90S", want, why);
+        scanJournal(jrn, 3);
+        sshDone(ask);
+        return;
+    }
+    lstrcpynA(armedPid, pidTok, (int) sizeof armedPid);
+    fails = 0;
+    nextAt = 0;
+    swprintf(jrn, 220, L"Silent Fan re-armed at %d %% idle \x00b7 the patched"
+                       L" law ran with no state behind it\n (that is what a"
+                       L" boot does, and what a write that never landed"
+                       L" leaves) \x00b7 the fan eases back on its own", want);
+    scanJournal(jrn, 1);
+    sshDone(ask);
+}
+
 /* ---- apply: memhook ---------------------------------------------- */
-static int fanApplyMemhook(const wchar_t *ask, const wchar_t *kh)
+static int fanApplyMemhook(const wchar_t *kh)
 {
     char out[1024], info[2048], pid[32], pidTok[32];
     unsigned char *elf = NULL, *blob;
@@ -9907,7 +11851,7 @@ static int fanApplyMemhook(const wchar_t *ask, const wchar_t *kh)
     int ok;
 
     /* 1. info */
-    if (runSsh(ask, kh, FAN_INFO_CMD, NULL, info, sizeof info, 15000) != 0) {
+    if (runSsh(kh, FAN_INFO_CMD, NULL, info, sizeof info, 15000) != 0) {
         printf("  scanner not reachable\n");
         return 1;
     }
@@ -9924,7 +11868,7 @@ static int fanApplyMemhook(const wchar_t *ask, const wchar_t *kh)
     {
         char *b64out = (char *) malloc(700 * 1024);
         if (!b64out) return 1;
-        rc = runSsh(ask, kh, FAN_PULL_CMD, NULL, b64out, 700 * 1024, 60000);
+        rc = runSsh(kh, FAN_PULL_CMD, NULL, b64out, 700 * 1024, 60000);
         if (rc != 0) { free(b64out); printf("  cannot read " SCAN_APP "\n");
                        return 1; }
         elf = (unsigned char *) malloc(400 * 1024);
@@ -9968,7 +11912,7 @@ static int fanApplyMemhook(const wchar_t *ask, const wchar_t *kh)
     printf("  profile gate OK (factory 2.1.0-10 anchors)\n");
 
     /* 3. base + writability */
-    if (runSsh(ask, kh, FAN_MAPS_CMD, NULL, out, sizeof out, 10000) != 0) {
+    if (runSsh(kh, FAN_MAPS_CMD, NULL, out, sizeof out, 10000) != 0) {
         free(elf);
         printf("  cannot read /proc/pid/maps\n");
         return 1;
@@ -9991,7 +11935,7 @@ static int fanApplyMemhook(const wchar_t *ask, const wchar_t *kh)
     }
 
     /* 4. current hook state */
-    if (fanReadRam(ask, kh, pidTok, base, FAN_F_HOOK, buf, 8) != 8) {
+    if (fanReadRam(kh, pidTok, base, FAN_F_HOOK, buf, 8) != 8) {
         free(elf);
         printf("  cannot read the hook site (EIO means this build"
                " forbids RAM patching - use the shell loop)\n");
@@ -10017,9 +11961,9 @@ static int fanApplyMemhook(const wchar_t *ask, const wchar_t *kh)
     snapB[1] = (unsigned char *) malloc(256);
     snapB[2] = (unsigned char *) malloc(4);
     if (!snapB[0] || !snapB[1] || !snapB[2]) { free(elf); return 1; }
-    ok = fanReadRam(ask, kh, pidTok, base, FAN_F_HOOK, snapB[0], 8) == 8
-      && fanReadRam(ask, kh, pidTok, base, FAN_F_CAVE, snapB[1], 256) == 256
-      && fanReadRam(ask, kh, pidTok, base, FAN_C_STATE, snapB[2], 4) == 4;
+    ok = fanReadRam(kh, pidTok, base, FAN_F_HOOK, snapB[0], 8) == 8
+      && fanReadRam(kh, pidTok, base, FAN_F_CAVE, snapB[1], 256) == 256
+      && fanReadRam(kh, pidTok, base, FAN_C_STATE, snapB[2], 4) == 4;
     if (!ok) {
         printf("  cannot snapshot the target regions\n");
         free(snapB[0]); free(snapB[1]); free(snapB[2]); free(elf);
@@ -10047,14 +11991,14 @@ static int fanApplyMemhook(const wchar_t *ask, const wchar_t *kh)
     {
         char hw[512], v[24];
         DWORD init = 100;
-        runSsh(ask, kh, FAN_HW_CMD, NULL, hw, sizeof hw, 8000);
+        runSsh(kh, FAN_HW_CMD, NULL, hw, sizeof hw, 8000);
         if (fanVal(hw, "PWM", v, sizeof v) && v[0]) init = (DWORD) atoi(v);
         fanPutLE32(blob + (FAN_C_INTEG - FAN_F_CAVE), init);
         printf("  loop armed: integral=%lu, gain=%d, target=%.1f C,"
                " clamp %d..%d\n", init, g_fanGain, g_fanTarget / 10.0,
                g_fanMin, g_fanMax);
     }
-    if (!fanWriteRam(ask, kh, pidTok, base, FAN_F_CAVE, blob, 256)) {
+    if (!fanWriteRam(kh, pidTok, base, FAN_F_CAVE, blob, 256)) {
         printf("  cave write failed (EIO -> this build forbids RAM"
                " patching; use the shell loop)\n");
         free(elf); free(blob);
@@ -10066,27 +12010,27 @@ static int fanApplyMemhook(const wchar_t *ask, const wchar_t *kh)
     {
         unsigned char hook[8];
         fanPutLE32(hook, a64B(FAN_F_HOOK, FAN_F_CAVE));
-        if (!fanWriteRam(ask, kh, pidTok, base, FAN_F_HOOK, hook, 4)) {
+        if (!fanWriteRam(kh, pidTok, base, FAN_F_HOOK, hook, 4)) {
             printf("  hook write failed - restoring cave\n");
-            fanWriteRam(ask, kh, pidTok, base, FAN_F_CAVE, snapB[1], 256);
+            fanWriteRam(kh, pidTok, base, FAN_F_CAVE, snapB[1], 256);
             free(elf); free(blob);
             return 1;
         }
     }
 
     /* 8. verify read-back + first tick */
-    if (fanReadRam(ask, kh, pidTok, base, FAN_F_HOOK, buf, 8) != 8
+    if (fanReadRam(kh, pidTok, base, FAN_F_HOOK, buf, 8) != 8
         || fanGetLE32(buf) != a64B(FAN_F_HOOK, FAN_F_CAVE)
         || fanGetLE32(buf + 4) != FAN_F_HOOK_W1) {
         printf("  verification FAILED - rolling back now\n");
-        fanWriteRam(ask, kh, pidTok, base, FAN_F_HOOK, snapB[0], 8);
-        fanWriteRam(ask, kh, pidTok, base, FAN_F_CAVE, snapB[1], 256);
+        fanWriteRam(kh, pidTok, base, FAN_F_HOOK, snapB[0], 8);
+        fanWriteRam(kh, pidTok, base, FAN_F_CAVE, snapB[1], 256);
         free(elf); free(blob);
         return 1;
     }
     printf("  hook verified in RAM (file on disk untouched)\n");
     Sleep(4000);
-    if (fanReadRam(ask, kh, pidTok, base, FAN_C_STATE, buf, 4) == 4) {
+    if (fanReadRam(kh, pidTok, base, FAN_C_STATE, buf, 4) == 4) {
         DWORD st = fanGetLE32(buf);
         if (st == FAN_STATE_MAGIC)
             printf("  state: armed (no vendor tick yet - duty updates"
@@ -10096,7 +12040,7 @@ static int fanApplyMemhook(const wchar_t *ask, const wchar_t *kh)
         else
             printf("  state: unexpected value 0x%08x - check duty/RPM\n", st);
     }
-    runSsh(ask, kh, FAN_HW_CMD, NULL, out, sizeof out, 8000);
+    runSsh(kh, FAN_HW_CMD, NULL, out, sizeof out, 8000);
     fanShowHw(out);
     printf("  restore: --scanner-fan restore   (rollback = reboot)\n");
     free(elf); free(blob);
@@ -10105,7 +12049,7 @@ static int fanApplyMemhook(const wchar_t *ask, const wchar_t *kh)
 }
 
 /* ---- restore ------------------------------------------------------ */
-static int fanRestore(const wchar_t *ask, const wchar_t *kh)
+static int fanRestore(const wchar_t *kh)
 {
     char offs[3][16];
     int lens[3];
@@ -10114,31 +12058,31 @@ static int fanRestore(const wchar_t *ask, const wchar_t *kh)
     unsigned long long base;
     int n, i;
 
-    runSsh(ask, kh, FAN_LOOP_STOP_CMD, NULL, out, sizeof out, 8000);
+    runSsh(kh, FAN_LOOP_STOP_CMD, NULL, out, sizeof out, 8000);
     n = fanSnapLoad(offs, lens, bufs);
     if (n < 0) {
         printf("  no RAM snapshot on this PC - nothing to restore"
                " (a reboot always restores the factory curve)\n");
         return 0;
     }
-    runSsh(ask, kh, FAN_GETPID_CMD, NULL, out, sizeof out, 8000);
+    runSsh(kh, FAN_GETPID_CMD, NULL, out, sizeof out, 8000);
     fanTok(out, pid, sizeof pid);
     if (!pid[0] || !isdigit(pid[0])) {
         printf("  app_tx2 is not running - factory state is back anyway\n");
         return 0;
     }
-    if (runSsh(ask, kh, FAN_MAPS_CMD, NULL, out, sizeof out, 10000) != 0)
+    if (runSsh(kh, FAN_MAPS_CMD, NULL, out, sizeof out, 10000) != 0)
         return 1;
     base = fanMapsBase(out);
     if (!base) { printf("  cannot find the code mapping\n"); return 1; }
     for (i = 0; i < n; i++) {
         unsigned long long foff = strtoull(offs[i], NULL, 16);
-        if (!fanWriteRam(ask, kh, pid, base, foff, bufs[i], lens[i])) {
+        if (!fanWriteRam(kh, pid, base, foff, bufs[i], lens[i])) {
             printf("  restore write failed at %s\n", offs[i]);
             return 1;
         }
     }
-    if (fanReadRam(ask, kh, pid, base, FAN_F_HOOK, bufs[0], 8) == 8
+    if (fanReadRam(kh, pid, base, FAN_F_HOOK, bufs[0], 8) == 8
         && fanClassify(fanGetLE32(bufs[0]), fanGetLE32(bufs[0] + 4)) == 0)
         printf("  hook site verified as factory\n");
     else
@@ -10149,16 +12093,16 @@ static int fanRestore(const wchar_t *ask, const wchar_t *kh)
 }
 
 /* ---- probe (profile research, read-only) -------------------------- */
-static int fanProbe(const wchar_t *ask, const wchar_t *kh)
+static int fanProbe(const wchar_t *kh)
 {
-    char info[2048], out[1024], maps[4096];
+    char info[2048], maps[4096];
     char v[80];
     unsigned char *elf = NULL;
     int bl = 0, i;
     char path[MAX_PATH];
     FILE *f;
 
-    if (runSsh(ask, kh, FAN_INFO_CMD, NULL, info, sizeof info, 15000) != 0) {
+    if (runSsh(kh, FAN_INFO_CMD, NULL, info, sizeof info, 15000) != 0) {
         printf("  scanner not reachable\n");
         return 1;
     }
@@ -10167,13 +12111,13 @@ static int fanProbe(const wchar_t *ask, const wchar_t *kh)
     if (!v[0] || !isdigit(v[0])) {
         printf("  app_tx2 not running - probing the on-disk binary only\n");
     } else {
-        runSsh(ask, kh, FAN_MAPS_CMD, NULL, maps, sizeof maps, 10000);
+        runSsh(kh, FAN_MAPS_CMD, NULL, maps, sizeof maps, 10000);
     }
     {
         char *b64out = (char *) malloc(700 * 1024);
         int rc;
         if (!b64out) return 1;
-        rc = runSsh(ask, kh, FAN_PULL_CMD, NULL, b64out, 700 * 1024, 60000);
+        rc = runSsh(kh, FAN_PULL_CMD, NULL, b64out, 700 * 1024, 60000);
         if (rc == 0) {
             elf = (unsigned char *) malloc(400 * 1024);
             if (elf) bl = b64Decode(b64out, elf, 400 * 1024);
@@ -10206,19 +12150,19 @@ static int fanProbe(const wchar_t *ask, const wchar_t *kh)
         for (i = 0; i < phnum; i++) {
             const unsigned char *e = elf + phoff + (size_t) i * phentsize;
             unsigned int type, flags;
-            unsigned long long o, v, fsz, msz;
+            unsigned long long o, va, fsz, msz;
             if (e + 56 > elf + bl) break;
             memcpy(&type, e, 4); memcpy(&flags, e + 4, 4);
-            memcpy(&o, e + 8, 8); memcpy(&v, e + 16, 8);
+            memcpy(&o, e + 8, 8); memcpy(&va, e + 16, 8);
             memcpy(&fsz, e + 32, 8); memcpy(&msz, e + 40, 8);
             if (type == 1) {
                 printf("   PT_LOAD%d off=0x%llx va=0x%llx filesz=0x%llx"
-                       " flags=%c%c%c\n", i, o, v, fsz,
+                       " flags=%c%c%c\n", i, o, va, fsz,
                        (flags & 4) ? 'x' : '-', (flags & 2) ? 'w' : '-',
                        (flags & 1) ? 'r' : '-');
                 if (f) fprintf(f, "PT_LOAD %d off=0x%llx va=0x%llx"
                                   " filesz=0x%llx flags=%x\n",
-                                  i, o, v, fsz, flags);
+                                  i, o, va, fsz, flags);
             }
         }
     }
@@ -10280,8 +12224,8 @@ static int fanProbe(const wchar_t *ask, const wchar_t *kh)
 }
 
 /* ---- learn: measure the fan that is actually fitted -------------------
- * The step test behind docs/research/fan-calibration-2026-11-29.md, repeated
- * against the scanner on the cable. Three numbers come out of it, all about
+ * The step test behind the measured band (docs/scanner-fan-control.md),
+ * repeated against the scanner on the cable. Three numbers come out of it, all about
  * the low end, because that is where a fan lies to you:
  *
  *   KICK  below this nothing moves at all on this fan;
@@ -10316,7 +12260,7 @@ static int fanProbe(const wchar_t *ask, const wchar_t *kh)
  * A coarse sweep brackets the start, a bisection narrows it to a few PWM,
  * and candidates above it are confirmed by repeated cold starts - a single
  * observation of a coin toss is not a floor. Like every other fan verb this
- * is RAM only: the result goes to /tmp/exstar_fan.cal so `status`, the Smart
+ * is RAM only: the result goes to /tmp/exstar_fan.cal so `status`, the Silent
  * Fan card and the next apply all speak the same numbers, and a reboot
  * clears it together with the loop. */
 #define FAN_CAL_PUSH    40      /* ms between two re-assertions of a point  */
@@ -10551,9 +12495,9 @@ static int fanCalRpmAt(const int *duty, const int *rpm, int n, int d)
     return 0;
 }
 
-static int fanLearn(const wchar_t *ask, const wchar_t *kh)
+static int fanLearn(const wchar_t *kh)
 {
-    char script[6144], b64[12288], rout[2048], out[12288], cmd[256];
+    char script[12288], b64[20480], rout[2048], out[12288], cmd[256];
     int  duty[FAN_CAL_MAX], rpm[FAN_CAL_MAX], lo[FAN_CAL_MAX], hi[FAN_CAL_MAX];
     int  temp[FAN_CAL_MAX], ref[FAN_CAL_MAX];
     int  n = 0, i, pts = 0, errc = 0, n2, ms = 0;
@@ -10566,26 +12510,27 @@ static int fanLearn(const wchar_t *ask, const wchar_t *kh)
     int  r;
 
     /* our own loop would fight every single step of the sweep */
-    runSsh(ask, kh, FAN_LOOP_STAT_CMD, NULL, rout, sizeof rout, 8000);
+    runSsh(kh, FAN_LOOP_STAT_CMD, NULL, rout, sizeof rout, 8000);
     hadLoop = strstr(rout, "LOOP=on") != NULL;
     if (hadLoop) {
-        runSsh(ask, kh, FAN_LOOP_STOP_CMD, NULL, rout, sizeof rout, 8000);
+        runSsh(kh, FAN_LOOP_STOP_CMD, NULL, rout, sizeof rout, 8000);
         printf("  our loop is stopped while the fan is being measured\n");
     }
-    runSsh(ask, kh, FAN_HW_CMD, NULL, rout, sizeof rout, 8000);
+    runSsh(kh, FAN_HW_CMD, NULL, rout, sizeof rout, 8000);
     printf("  before:");
     fanShowHw(rout);
 
     n2 = fanBuildCalScript(script, sizeof script, &pts, &ms);
     if (n2 <= 0 || n2 >= (int) sizeof script) {
-        printf("  the step-test script does not fit its buffer\n");
+        printf("  the step-test script does not fit its buffer (%d bytes"
+               " needed, %d available)\n", n2, (int) sizeof script);
         if (hadLoop)
             printf("  the loop that ran before is stopped: switch the module"
                    " on again to re-attach it\n");
         return 1;
     }
     b64Encode((unsigned char *) script, n2, b64, sizeof b64);
-    if (runSsh(ask, kh, FAN_CAL_WPIPE_CMD, b64, rout, sizeof rout, 10000) != 0
+    if (runSsh(kh, FAN_CAL_WPIPE_CMD, b64, rout, sizeof rout, 10000) != 0
         || !strstr(rout, "WROTE")) {
         printf("  could not upload the step-test script\n");
         return 1;
@@ -10593,9 +12538,9 @@ static int fanLearn(const wchar_t *ask, const wchar_t *kh)
     printf("  sweeping %d duty points, %d ms each - the fan changes speed on"
            " purpose and stops first, about %d s in all\n",
            pts, g_fanCalWait, ms / 1000);
-    r = runSsh(ask, kh, FAN_CAL_RUN_CMD, NULL, out, sizeof out,
+    r = runSsh(kh, FAN_CAL_RUN_CMD, NULL, out, sizeof out,
                ms > 30000 ? ms : 30000);
-    runSsh(ask, kh, FAN_CAL_DEL_CMD, NULL, rout, sizeof rout, 8000);
+    runSsh(kh, FAN_CAL_DEL_CMD, NULL, rout, sizeof rout, 8000);
     if (r != 0) {
         printf("  the sweep did not finish over ssh; the script puts the"
                " duty back on exit, check pwm1 by hand\n");
@@ -10842,7 +12787,7 @@ static int fanLearn(const wchar_t *ask, const wchar_t *kh)
     printf("  band    : no rotation below %d/255, a cold start up to %d/255"
            " is this fan's coin toss\n", kick, margD);
     wsprintfA(cmd, FAN_CAL_SAVE_TMPL, kick, margD, hold, holdRpm);
-    if (runSsh(ask, kh, cmd, NULL, rout, sizeof rout, 8000) == 0)
+    if (runSsh(kh, cmd, NULL, rout, sizeof rout, 8000) == 0)
         printf("  remembered on the device: %s\n", rout);
     else
         printf("  could not write /tmp/exstar_fan.cal - the numbers below"
@@ -10852,26 +12797,26 @@ static int fanLearn(const wchar_t *ask, const wchar_t *kh)
         printf("  not applied (--fan-cal-apply no)\n");
         if (hadLoop) {
             if (!g_fanCurveGiven)
-                g_fanCurve = FANCURVE_SMART;
+                g_fanCurve = FANCURVE_SILENT;
             printf("  re-attaching the loop that ran before the test, with"
                    " the floor it had\n");
-            return fanApplyShell(ask, kh);
+            return fanApplyShell(kh);
         }
     } else if (g_fanCalApply < 0 && !hadLoop) {
         printf("  not applied: nothing of ours was running before the test,"
                " so the scanner keeps the vendor curve\n");
     } else {
         if (!g_fanCurveGiven) {
-            /* the Smart Fan policy, not the bare command-line PID: what a
+            /* the Silent Fan policy, not the bare command-line PID: what a
              * measurement is for is the module the user actually runs */
-            g_fanCurve = FANCURVE_SMART;
-            printf("  curve: the Smart Fan policy (give --fan-curve to"
+            g_fanCurve = FANCURVE_SILENT;
+            printf("  curve: the Silent Fan policy (give --fan-curve to"
                    " change that)\n");
         }
         g_fanMin = hold;
         g_fanMinGiven = 1;   /* measured here: fanApplyShell must not go
                            * and look for a floor a second time */
-        return fanApplyShell(ask, kh);
+        return fanApplyShell(kh);
     }
     printf("  these numbers whenever you want them: --scanner-fan apply"
            " --fan-curve pid --fan-min %d --fan-start %d --fan-full %d\n",
@@ -10887,6 +12832,11 @@ static int scannerFan(const char *mode)
     int r = 1;
 
     if (!okIpChars(g_scanIp)) { printf("bad --scanner-ip\n"); return 2; }
+    /* a duty typed by hand is manual, which is also the only curve that lets
+     * itself be asked for a standstill; --fan-curve with this verb is how the
+     * card leaves manual again without touching the running loop */
+    if (_stricmp(mode, "duty") == 0 && !g_fanCurveGiven)
+        g_fanCurve = FANCURVE_MANUAL;
     if (g_fanTarget < 0 || g_fanTarget > 1200 || g_fanMin < 0
         || g_fanMax > 255 || g_fanMin > g_fanMax || g_fanGain < 1
         || g_fanGain > 500 || g_fanPoll < 100 || g_fanPoll > 60000
@@ -10895,21 +12845,23 @@ static int scannerFan(const char *mode)
         || g_fanKd < 0 || g_fanKd > 500
         || g_fanKick < 0 || g_fanKick > 255 || g_fanKickMs < 200
         || g_fanKickMs > 10000 || g_fanStall < 0 || g_fanStall > 30000
-        || g_fanRunRpm < 0 || g_fanRunRpm > 3000) {
+        || g_fanRunRpm < 0 || g_fanRunRpm > 3000
+        || g_fanRel < 1000 || g_fanRel > 60000) {
         printf("fan parameters out of range\n");
         return 2;
     }
-    if (g_fanDutyPct < 10 || g_fanDutyPct > 100
+    if ((g_fanDutyPct < (g_fanCurve == FANCURVE_MANUAL ? 0 : 10)
+         || g_fanDutyPct > 100)
         || g_fanStart < 0 || g_fanStart > 1200
         || g_fanFull < 0 || g_fanFull > 1200) {
-        printf("fan curve parameters out of range (duty 10..100,"
-               " temperatures 0..120)\n");
+        printf("fan curve parameters out of range (duty 0..100 for"
+               " manual, 10..100 otherwise, temperatures 0..120)\n");
         return 2;
     }
     {   /* the duty curve is what makes the fan move smoothly and it divides
          * by FULL - TGT; a band narrower than 1 C is a step, not a ramp,
          * which is exactly the thing this loop exists to remove */
-        int tgt = g_fanCurve == FANCURVE_PID ? g_fanTarget : g_fanStart;
+        int tgt = FAN_HOLD_CURVE();
         if (g_fanFull - tgt < 10) {
             printf("the temperature band must be at least 1 C wide"
                    " (holds %.1f C, tops out at %.1f C)\n",
@@ -10972,32 +12924,73 @@ static int scannerFan(const char *mode)
     printf("scanner fan %s (%s) @ %s\n", mode, g_fanMode, g_scanIp);
 
     if (_stricmp(mode, "status") == 0) {
-        if (runSsh(ask, kh, FAN_INFO_CMD, NULL, out, sizeof out, 15000) != 0)
+        if (runSsh(kh, FAN_INFO_CMD, NULL, out, sizeof out, 15000) != 0)
             printf("  scanner not reachable\n");
-        else
+        else {
             printf("  %s", out);
-        runSsh(ask, kh, FAN_HW_CMD, NULL, out, sizeof out, 8000);
+            fanShowPersistent(out);
+        }
+        runSsh(kh, FAN_HW_CMD, NULL, out, sizeof out, 8000);
         fanShowHw(out);
         r = 0;
     } else if (_stricmp(mode, "apply") == 0) {
         if (_stricmp(g_fanMode, "memhook") == 0)
-            r = fanApplyMemhook(ask, kh);
+            r = fanApplyMemhook(kh);
         else if (_stricmp(g_fanMode, "shell") == 0)
-            r = fanApplyShell(ask, kh);
+            r = fanApplyShell(kh);
         else
             { printf("fan mode must be shell or memhook\n"); r = 2; }
     } else if (_stricmp(mode, "stop") == 0) {
-        runSsh(ask, kh, FAN_LOOP_STOP_CMD, NULL, out, sizeof out, 8000);
+        runSsh(kh, FAN_LOOP_STOP_CMD, NULL, out, sizeof out, 8000);
         printf("  %s\n", out);
         r = 0;
     } else if (_stricmp(mode, "learn") == 0) {
-        r = fanLearn(ask, kh);
+        r = fanLearn(kh);
     } else if (_stricmp(mode, "restore") == 0) {
-        r = fanRestore(ask, kh);
+        r = fanRestore(kh);
+    } else if (_stricmp(mode, "duty") == 0) {
+        r = fanSetDuty(kh);
     } else if (_stricmp(mode, "probe") == 0) {
-        r = fanProbe(ask, kh);
+        r = fanProbe(kh);
+    } else if (_stricmp(mode, "install") == 0) {
+        r = fanInstallPersistent(kh);
+    } else if (_stricmp(mode, "uninstall") == 0) {
+        r = fanInstallerVerb(kh, "uninstall", 60000);
+    } else if (_stricmp(mode, "purge") == 0) {
+        r = fanInstallerVerb(kh, "purge", 60000);
+    } else if (_stricmp(mode, "patch") == 0) {
+        r = fanPatchVerb(kh, "patch", 60000);
+    } else if (_stricmp(mode, "live") == 0) {
+        /* the injection into the process that is already running: it takes the
+         * previous rehearsal down first, lays the cave, verifies it, and only
+         * then redirects the law. Longer timeout for the extra read-backs */
+        r = fanPatchVerb(kh, "live", 90000);
+    } else if (_stricmp(mode, "rearm") == 0) {
+        /* the boot's own verb, runnable by hand: three bytes, no code */
+        r = fanPatchVerb(kh, "rearm", 60000);
+    } else if (_stricmp(mode, "persist-on") == 0) {
+        char vb[32];
+
+        snprintf(vb, sizeof vb, "persist on %d",
+                 g_fanDutyGiven ? g_fanDutyPct : scFanWantedPct());
+        r = fanPatchVerb(kh, vb, 60000);
+    } else if (_stricmp(mode, "persist-off") == 0) {
+        r = fanPatchVerb(kh, "persist off", 60000);
+    } else if (_stricmp(mode, "persist-status") == 0) {
+        r = fanPatchVerb(kh, "persist status", 30000);
+    } else if (_stricmp(mode, "unpatch") == 0) {
+        r = fanPatchVerb(kh, "unpatch", 60000);
+    } else if (_stricmp(mode, "patch-status") == 0) {
+        r = fanPatchVerb(kh, "status", 30000);
+    } else if (_stricmp(mode, "arm") == 0) {
+        r = fanPatchArm(kh);
+    } else if (_stricmp(mode, "disarm") == 0) {
+        r = fanPatchDisarm(kh);
     } else {
-        printf("mode must be status | apply | stop | learn | restore | probe\n");
+        printf("mode must be status | apply | duty | stop | learn |"
+               " restore | probe | install | uninstall | purge"
+               " | patch | live | rearm | persist-on | persist-off"
+               " | persist-status | unpatch | patch-status | arm | disarm\n");
         r = 2;
     }
     sshDone(ask);
@@ -11008,7 +13001,7 @@ static int scannerFan(const char *mode)
 /* CLI                                                                 */
 /* ------------------------------------------------------------------ */
 
-static int runCli(int argc, wchar_t **argv)
+static int runCliSeg(int argc, wchar_t **argv)
 {
     UINT mask = 0;
     int i, rc = 1;
@@ -11055,6 +13048,8 @@ static int runCli(int argc, wchar_t **argv)
             g_fanMax = (int) wcstod(argv[++i], NULL);
         else if (!_wcsicmp(argv[i], L"--fan-poll") && i + 1 < argc)
             g_fanPoll = (int) wcstod(argv[++i], NULL);
+        else if (!_wcsicmp(argv[i], L"--fan-release") && i + 1 < argc)
+            g_fanRel = (int) wcstod(argv[++i], NULL);
         else if (!_wcsicmp(argv[i], L"--fan-slew") && i + 1 < argc)
             g_fanSlew = (int) wcstod(argv[++i], NULL);
         else if (!_wcsicmp(argv[i], L"--fan-kp") && i + 1 < argc)
@@ -11074,18 +13069,22 @@ static int runCli(int argc, wchar_t **argv)
         else if (!_wcsicmp(argv[i], L"--fan-curve") && i + 1 < argc) {
             static char cv[16];
             w2a(argv[++i], cv, sizeof cv);
-            if (!_stricmp(cv, "auto"))       g_fanCurve = FANCURVE_AUTO;
-            else if (!_stricmp(cv, "fixed")) g_fanCurve = FANCURVE_FIXED;
-            else if (!_stricmp(cv, "off"))   g_fanCurve = FANCURVE_OFF;
-            else if (!_stricmp(cv, "pid"))   g_fanCurve = FANCURVE_SMART;
+            if (!_stricmp(cv, "auto"))        g_fanCurve = FANCURVE_AUTO;
+            else if (!_stricmp(cv, "fixed"))  g_fanCurve = FANCURVE_FIXED;
+            else if (!_stricmp(cv, "off"))    g_fanCurve = FANCURVE_OFF;
+            else if (!_stricmp(cv, "manual")) g_fanCurve = FANCURVE_MANUAL;
+            else if (!_stricmp(cv, "pid"))    g_fanCurve = FANCURVE_SILENT;
             else {
-                printf("fan curve must be auto | fixed | off | pid\n");
+                printf("fan curve must be auto | fixed | off | manual | pid\n");
                 return 2;
             }
             g_fanCurveGiven = TRUE;
         }
-        else if (!_wcsicmp(argv[i], L"--fan-duty") && i + 1 < argc)
+        else if (!_wcsicmp(argv[i], L"--fan-duty") && i + 1 < argc) {
             g_fanDutyPct = (int) wcstod(argv[++i], NULL);
+            g_fanDutyGiven = TRUE;    /* the duty verb keeps the number the
+                                       * loop already holds when given none */
+        }
         else if (!_wcsicmp(argv[i], L"--fan-start") && i + 1 < argc)
             g_fanStart = (int) (wcstod(argv[++i], NULL) * 10.0 + 0.5);
         else if (!_wcsicmp(argv[i], L"--fan-full") && i + 1 < argc)
@@ -11194,11 +13193,16 @@ static int runCli(int argc, wchar_t **argv)
                "           (keeps the scanner AP visible to phones whose\n"
                "            region blocks 5.8 GHz; see docs/scanner-wifi"
                "-channel-fix.md)\n"
-               "       ExStarModManager --scanner-fan status|apply|stop|learn|restore|probe\n"
+               "       ExStarModManager --scanner-fan"
+               " status|apply|duty|stop|learn|restore|probe|install|uninstall|purge"
+               "|patch|unpatch|patch-status|arm|disarm\n"
                "           [--fan-mode shell|memhook] [--fan-target 45.0]"
                " [--fan-min 72]\n"
                "           [--fan-max 255] [--fan-gain 8] [--fan-poll 200]"
                " [--scanner-ip ...]\n"
+               "           [--fan-release 3000]   ms the vendor may stay quiet"
+               " before the loop takes the fan\n"
+               "            down to --fan-min\n"
                "           [--fan-slew 20] [--fan-kp 5] [--fan-ki 1]"
                " [--fan-kd 5]\n"
                "           [--fan-kick 200] [--fan-kick-ms 1500]"
@@ -11207,10 +13211,17 @@ static int runCli(int argc, wchar_t **argv)
               " restarted\n"
               "            (0 for 0.5 s, then a strong duty every 20 ms), and\n"
               "            the rescues are counted for the card\n"
-               "           [--fan-curve auto|fixed|off|pid [--fan-duty 40]"
-               " [--fan-start 44]\n"
-               "            [--fan-full 47]]   pid is what the Smart Fan"
-               " switch runs\n"
+                "           [--fan-curve auto|fixed|off|pid|manual]"
+                " [--fan-duty 40]\n"
+                "           [--fan-start 44] [--fan-full 47]\n"
+                "            pid is what the Silent Fan switch runs; manual"
+                "            keeps a duty you typed as the floor while the"
+                "            SoC stays at or below the hold and lets the"
+                "            curve out-rank it above that.  duty moves what"
+                "            a running loop holds without restarting it;"
+                "            --fan-curve pid with it hands the fan back to"
+                "            the curve.  Both ease through the loop's own"
+                "            slew\n"
                "           [--fan-cal-start 36] [--fan-cal-stop 255]"
                " [--fan-cal-step 24]\n"
                "           [--fan-cal-wait 3500] [--fan-cal-res 3]"
@@ -11224,8 +13235,24 @@ static int runCli(int argc, wchar_t **argv)
                 "            is bisected and probed downward, and a floor is believed only\n"
                 "            after --fan-cal-confirm cold starts - about 3 min, and the\n"
                 "            point being held is shown on the card\n"
-               "           (memory-only fan control, reboot restores; see"
-               " docs/scanner-fan-control.md)\n");
+                "           (apply, stop and duty are memory-only: a reboot"
+                "            restores the vendor curve. install puts the mode on"
+                "            flash, so it survives one; uninstall and purge undo it."
+                " See"
+               " docs/scanner-fan-control.md)\n"
+                "           patch/unpatch swap the vendor's control law itself"
+                " (one word INSIDE\n            the law, not at its call site,"
+                " + a cave;\n            exact-sha gate, .orig backup, refuses"
+                " any other build). The law keeps\n            running and keeps"
+                " writing pwm: the cave only rescales the duty it\n"
+                "            computed, from the idle duty up to the stock law's"
+                " own 100 %% at the\n            stock law's own degree, and"
+                " never above the stock answer. A patched\n            binary is"
+                " passive until `arm --fan-duty W` writes its 3-byte state in\n"
+                "            RAM (W is that idle duty in percent, 18..40; 25 is"
+                " what this machine was\n            measured at). disarm hands"
+                " the fan back now; patch-status shows\n            the file,"
+                " the hook and the state\n");
         return 2;
     }
     /* full automation: --install / --remove without --modules act on
@@ -11241,6 +13268,49 @@ static int runCli(int argc, wchar_t **argv)
     default: doList(); rc = 0;             break;
     }
     return rc;
+}
+
+/* The Scanner card's module switch spells its chain the way a shell does -
+ * "stop && patch && arm" - and CreateProcess hands that child one argv with
+ * nobody to eat the separator, so "&&" is the CLI's own. Segments run left
+ * to right and the first one that fails ends the chain with its own report
+ * and code: nothing runs past a verb that said no. */
+static int runCli(int argc, wchar_t **argv)
+{
+    wchar_t *seg[64];
+    int i, start = 1, at, n, rc;
+
+    /* the shape is judged before anything runs: a chain that lost a command
+     * beside an "&&" is a caller's mistake, and finding that out halfway
+     * through a flash write is exactly the surprise these verbs exist to
+     * avoid */
+    if (wcscmp(argv[1], L"&&") == 0 || wcscmp(argv[argc - 1], L"&&") == 0) {
+        printf("&& wants a command on both sides\n");
+        return 2;
+    }
+    for (i = 1; i + 1 < argc; i++)
+        if (wcscmp(argv[i], L"&&") == 0 && wcscmp(argv[i + 1], L"&&") == 0) {
+            printf("&& wants a command on both sides\n");
+            return 2;
+        }
+    for (;;) {
+        n = 0;
+        at = start;
+        while (at < argc && wcscmp(argv[at], L"&&") != 0)
+            at++;
+        seg[n++] = argv[0];            /* runCliSeg reads argv[1..]        */
+        while (start < at) {
+            if (n >= (int) (sizeof seg / sizeof *seg)) {
+                printf("too many arguments in one segment of the chain\n");
+                return 2;
+            }
+            seg[n++] = argv[start++];
+        }
+        rc = runCliSeg(n, seg);
+        if (rc != 0 || at == argc)
+            return rc;                 /* the first refusal ends the chain */
+        start = at + 1;
+    }
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int show)

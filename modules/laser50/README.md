@@ -5,8 +5,7 @@
 > internals: [docs/architecture.md](../../docs/architecture.md). Full RE
 > protocol: [docs/research/laser-plane-ids.md](../../docs/research/laser-plane-ids.md)
 > (+ [scanpage-qml-resources.md](../../docs/research/scanpage-qml-resources.md)
-> for the caption's qrc machinery); batch journal:
-> [batch-2026-11-17-status.md](../../docs/research/batch-2026-11-17-status.md).
+> for the caption's qrc machinery).
 
 **TL;DR for a cold reader**
 

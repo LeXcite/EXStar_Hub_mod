@@ -1,7 +1,7 @@
 /* fan_blob_check.c - offline validator for the --scanner-fan A64 blob.
- * Mirrors the encoders/constants in src\manager.c (fanBuildPidBlob is
- * textually synced from it by tools\sync_fan_check.ps1); prints the
- * loop words and checks them against the known-good factory facts:
+ * Mirrors the encoders and constants of fanBuildPidBlob in src\manager.c by
+ * hand: the two files share no header, so this one re-encodes the words from
+ * the same rules and checks them against the known-good factory facts:
  *   - the collaborator's status.cgi tags his pid hook as file bytes
  *     "c66a0014" at 151088 == LE encoding of `b 260424`  -> our b must
  *     encode to exactly that word;

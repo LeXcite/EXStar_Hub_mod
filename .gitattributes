@@ -1,6 +1,13 @@
 # normalize line endings in the repository
 * text=auto
 
+# the shell that runs ON THE SCANNER has to keep LF. busybox ash treats a CR as
+# part of the command, so a CRLF checkout of these three is a payload that fails
+# at boot, and build.ps1 embeds them into the manager exe byte for byte
+# (RCDATA -> base64 -> the device), so a checkout decides what the device gets.
+# The boot matrix in docs/scanner-fan-control.md was measured with these three.
+tools/fan/* text eol=lf
+
 # binaries never get EOL conversion
 *.exe binary
 *.dll binary

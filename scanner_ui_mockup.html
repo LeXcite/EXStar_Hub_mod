@@ -24,7 +24,7 @@
     KPI2 THERMAL·CORE   <- ZCPUTEMP (+ ZGIRDERTEMP, ZSENSOR*TEMP in subline)
     KPI3 POWER (shimmer)<- battery pct (hub deviceExtraInfo) + ZBATTERYVTG/CUR
     card Thermal map    <- ZCPUTEMP ZGIRDERTEMP ZSENSOR0/1MONOTEMP ZSENSORCOLORTEMP
-    card Smart Fan      <- /dev/hwmon fan1_input pwm1 + /tmp/exstar_fan.{mode,cal,cal.prog,kicks}
+    card Silent Fan      <- /dev/hwmon fan1_input pwm1 + /tmp/exstar_fan.{mode,cal,cal.prog,kicks}
     card Battery        <- ZBATTERYVTG/CUR/STATUS, ZCHGSTATUS, BATTERYGAUGESTATUS
     card Network·AP     <- WIFICHANNEL, WIFIQUALITY, SEGIP1..4, RWAPControl, APReboot
     card Device         <- programVersion, uptime, df eMMC, WORKMODE, ZUSBTYPE/
@@ -195,6 +195,24 @@ main{
 .sw.on{background:linear-gradient(90deg,#3fa9e0,#6a78e8)}
 .sw.on i{transform:translateX(16px); background:#fff}
 
+/* manual duty: the card's one input besides the switch */
+.manrow{display:flex; align-items:center; gap:9px; margin-top:12px}
+.manrow .sw{margin-left:0}
+.num{
+  width:50px; font:600 13px "Segoe UI"; color:#ebf6ff; text-align:center;
+  background:#1b1b1b; border:1px solid #333; border-radius:7px; padding:5px 4px;
+  outline:none;
+}
+.num:focus{border-color:var(--acc); background:#151515}
+.manrow .cap{font-size:11px; font-weight:600; letter-spacing:.3px; color:var(--t3)}
+/* the tachometer: 4 samples a second, rpm with the duty behind it */
+.trace{
+  position:relative; height:52px; margin-top:14px; border-radius:6px;
+  background:linear-gradient(180deg,#141414,#101010);
+  border:1px solid #242424; overflow:hidden;
+}
+.trace svg{position:absolute; inset:0; width:100%; height:100%}
+
 /* pills */
 .pills{display:flex; gap:6px; flex-wrap:wrap}
 .pill{
@@ -364,7 +382,7 @@ input[type=range]:disabled{opacity:.4; cursor:default}
     <div class="card on" id="cFan">
       <div class="stripe"></div>
       <div class="chead">
-        <span class="ctitle">Smart Fan</span><span class="vchip">ssh · rw</span>
+        <span class="ctitle">Silent Fan</span><span class="vchip">ssh · rw</span>
         <span class="spacer"></span>
         <span class="state">ON</span>
         <div class="sw on" id="fanSw"><i></i></div>
@@ -375,12 +393,15 @@ input[type=range]:disabled{opacity:.4; cursor:default}
         <div><div class="bv" id="dutyVal">28<small> %</small></div><div class="bu" id="dutyUnit">duty · pwm1 (72/255)</div></div>
         <div><div class="bv" id="fanModeTxt" style="font-size:15px;padding-bottom:4px">our loop (pid)</div><div class="bu">mode</div></div>
       </div>
-      <!-- PARITY NOTE: the shipped card is read-only below the read-out. What
-           it draws is this fan's own band out of /tmp/exstar_fan.cal: where it
-           stops turning, how far above that a cold start is a coin toss, and
-           the floor the loop will not ask to go under. There are no sliders on
-           purpose - a duty knob is what put this fan into its on/off cycle,
-           and every knob lives on the documented command line instead. -->
+      <!-- PARITY NOTE: the shipped card is read-out plus one action and one
+           typed number. What it draws is this fan's own band out of
+           /tmp/exstar_fan.cal: where it stops turning, how far above that a
+           cold start is a coin toss, and the floor the loop will not ask to go
+           under. The manual row is a percent typed once, not a slider - a duty
+           knob is what put this fan into its on/off cycle, and every other
+           knob lives on the documented command line instead. The trace is the
+           live tachometer (`R= P= T=` at 4/s), so a duty typed here can be
+           watched being reached instead of only heard. -->
       <div style="position:relative;height:5px;border-radius:3px;background:#333;margin-top:16px">
         <i id="fanFill" style="position:absolute;left:0;top:0;bottom:0;width:28%;border-radius:3px;background:var(--grad)"></i>
         <b id="fanDead" style="position:absolute;left:0;top:0;bottom:0;width:15%;border-radius:3px 0 0 3px;background:rgba(255,122,122,.5)"></b>
@@ -391,6 +412,29 @@ input[type=range]:disabled{opacity:.4; cursor:default}
       <div class="kv"><b>hold</b><span id="fanHold">44.0 °C</span></div>
       <div class="kv"><b>max at</b><span id="fanMaxT">47.0 °C</span></div>
       <div class="kv"><b>stall rescues</b><span id="fanKicks">0 · since boot</span></div>
+      <!-- The one input besides the switch: a manual duty. Not a slider - a
+           number typed once, held by the same loop through the same ramp, with
+           the curve still out-ranking it above the hold. The switch off means
+           the Silent Fan curve again, never the vendor and never "whatever was
+           last tried". Below the measured floor the rescue stands down, so a
+           typed 20 % that does not turn is the fan's answer, not a fault. -->
+      <div class="manrow">
+        <div class="sw" id="manSw"><i></i></div>
+        <input class="num" id="manNum" value="20" inputmode="numeric" aria-label="manual duty, percent">
+        <span class="cap" id="manCap">manual · the fan is at 20% now</span>
+      </div>
+      <!-- the tachometer: one streaming ssh session, four samples a second,
+           while this page is up - rpm with the duty behind it on its own scale,
+           last 60 s. This is what makes a flash a shape instead of a rumour. -->
+      <div class="trace">
+        <svg viewBox="0 0 300 52" preserveAspectRatio="none" aria-hidden="true">
+          <polyline points="0,34 40,33 70,35 100,30 130,31 160,27 190,26 220,24 250,25 300,23"
+                    fill="none" stroke="rgba(255,255,255,.16)" stroke-width="1.4"/>
+          <polyline points="0,18 40,19 70,17 100,22 130,21 160,26 190,27 220,30 250,29 300,32"
+                    fill="none" stroke="rgba(76,194,255,.9)" stroke-width="1.6"/>
+        </svg>
+      </div>
+      <div class="micro" id="traceCap">rpm 1 830 – 1 841 · duty 20 – 20% · last 60 s · live</div>
       <div style="margin-top:13px"><button class="btn" id="btnCal">Calibrate fan</button></div>
       <div class="alert" id="fanAlert"><span class="dot"></span><span><b>FANBLOCKED</b> — no RPM at a high duty: stop and check</span></div>
     </div>
@@ -540,7 +584,7 @@ J("ssh read-only channel up · app_tx2 sha256 6ff8c9e5… (gate match)");
 J("telemetry: vendor dev-stat 60 s + sysfs poll 1 s · AP ch40/80 MHz (chanlist 36–48)");
 J("kernel cooling: power_allocator 905 mW · trips 75/85/115 °C · fan bound cdev0","ok");
 
-/* Smart Fan: one switch and one action. Everything below the read-out is
+/* Silent Fan: one switch and one action. Everything below the read-out is
    reported, not set: the band is this fan's own measurement, and a duty knob
    is exactly what put this fan into its on/off cycle.
 
@@ -593,9 +637,18 @@ toggleSwitch($("fanSw"),on=>{
   S.fan.ctl=on;
   $("cFan").classList.toggle("on",on);
   $("cFan").querySelector(".state").textContent=on?"ON":"OFF";
-  J(on?("Smart Fan on — our loop holds "+S.fan.holdC.toFixed(1)+" °C above "
+  J(on?("Silent Fan on — our loop holds "+S.fan.holdC.toFixed(1)+" °C above "
         +Math.round(S.fan.floor*2.55)+"/255 in RAM, reboot restores the vendor curve")
-      :"Smart Fan off — the vendor curve owns the fan again", on?"ok":"warn");
+      :"Silent Fan off — the vendor curve owns the fan again", on?"ok":"warn");
+});
+toggleSwitch($("manSw"),on=>{
+  S.fan.man=on;
+  $("manCap").textContent = on
+    ? "manual · Enter sends it"
+    : "manual · the fan is at "+Math.round(S.fan.duty)+"% now";
+  J(on?("manual on - the loop holds "+$("manNum").value+"% through its own ramp"
+        +"; the curve adds above "+S.fan.holdC.toFixed(1)+" \u00b0C")
+      :"manual off - the Silent Fan curve again, not the vendor","ok");
 });
 toggleSwitch($("apSw"),on=>{
   S.net.ap=on;

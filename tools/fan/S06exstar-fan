@@ -1,0 +1,294 @@
+#!/bin/sh
+# ExStar Mod Manager - persistent fan loop launcher
+# installed as /etc/init.d/S06exstar-fan
+#
+# WHY THIS FILE LOOKS THE WAY IT DOES
+#
+# /etc/init.d/rcS is 26 lines and treats the two kinds of name differently
+# (read on the device 2026-11-30, the whole of it is this):
+#
+#   for i in /etc/init.d/S??* ;do
+#       [ ! -f "$i" ] && continue
+#       case "$i" in
+#       *.sh)  ( trap - INT QUIT TSTP; set start; . $i ) ;;   # sourced
+#       *)     $i start ;;                                    # forked
+#       esac
+#   done
+#
+# Two things follow, and only one of them is the hazard.
+#
+# 1. BOTH forms are synchronous. `set start; . $i` runs inside a subshell, and
+#    `$i start` is a fork that rcS waits for - neither has a `&`. So anything
+#    this script does in the foreground is time the scanner does not come up.
+#    That is the whole risk of putting a file in /etc/init.d, and it is why this
+#    one checks four cheap things, hands the waiting to a detached copy of
+#    itself, and returns.
+# 2. The sourced form runs inside `( ... )`, so an `exit` in a `.sh` script ends
+#    that subshell and rcS carries on with the next script. It cannot abandon
+#    the rest of the boot. (An earlier note in docs/research claimed the
+#    opposite from the shape of buildroot's rcS; the parentheses are what the
+#    device actually has, and they change the conclusion.)
+#
+# That is also why there is no `case $0` guard here for the case of being
+# installed under a `.sh` name. An earlier draft had one, to keep `exit` from
+# running inside a sourced script; given the parentheses the only thing a
+# sourced script can do to a boot is take time, and nothing here takes time in
+# the foreground. Fewer moving parts, and the behaviour is the same under either
+# name.
+#
+# So: no `.sh` suffix, because a name we control should not depend on a
+# subshell's protection to be well behaved, and because a forked script also
+# cannot disturb rcS's own shell - its positional parameters, traps, umask, cwd
+# survive us. Everything below is written so that no path through this file
+# blocks, waits for a device, or touches the fan before the payload has been
+# checked. If any check fails the script writes one line and leaves the fan to
+# the vendor, which is the state the scanner was built for.
+#
+# And it is `rcK` that reads this: /etc/inittab has `::shutdown:/etc/init.d/rcK`,
+# and rcK loops /etc/init.d/S??* in REVERSE with `$i stop` for a non-.sh name
+# (read on the device, confirmed by the boot log: a reboot with a valid payload
+# logged `125s stop asked the payload to stop`, one with the payload deleted
+# logged `3597s stop no payload to stop`). Two things follow. Good: a reboot hands
+# the fan back to the vendor deliberately instead of leaving a loop writing until
+# the power drops. Bad, and the same hazard as at boot: rcK waits for `stop` too,
+# so a `stop` that blocks extends the shutdown - which is why this path is measured
+# rather than assumed (2026-11-30, an instance in tmpfs with FAN_PAYLOAD pointed at
+# it): **413 ms with a live loop, 57 ms with none, 14 ms with no payload at all**.
+# Those 413 ms are `fand stop` waiting up to 5 x 200 ms for its loops to answer TERM
+# and then taking two looks to be sure; against the ~60 s a blocking foreground does
+# to a boot (measured in the same session) it is the right trade - but it is not
+# zero, and if this path ever grows a `wait` it will show up as a slow shutdown.
+#
+# And there are TWO payloads this script can start, which is why the start
+# branch looks at the flash before it looks at anything else. `enabled` is the
+# older one: a shell loop of ours that writes pwm itself. `module` is the newer
+# one: a single number, the idle duty the patched law inside app_tx2 is armed at
+# after the boot. They own the same fan in two different ways, so a boot that
+# finds both cannot know which one the user meant - it starts neither, writes
+# the reason in one line, and the fan runs the vendor law until a human picks
+# one. The newer path is `_rearm` below: it waits for app_tx2 (bounded), asks
+# the staged helper to put the three state bytes back, and writes the helper's
+# own answer into the boot log. It never injects code - `rearm` refuses a
+# process that runs factory code - because rewriting a running program with
+# nobody watching is not something this project does to a scanner at boot.
+#
+# The fan's own node is not assumed either: /dev/hwmon is a symlink a udev rule
+# creates, and on the boot measured 2026-11-30 it appeared at +9m49s while the
+# sysfs device was there from +0 s. Waiting for the link is waiting for a
+# stranger's timing, so `wait_node` looks for the hwmon device by name and the
+# loop does the same again when it starts.
+#
+# Usage (by hand, over ssh): S06exstar-fan start|stop|restart|status
+
+# Both paths can be pointed somewhere else by the environment, for the same
+# reason fand's FAND_DIR can: the launcher has to be testable without installing
+# it, and a test that writes to /etc/init.d proves nothing about a mistake
+# because it cannot be undone from inside. Installed by the manager, neither
+# variable is set and the defaults below are what runs.
+SELF=${FAN_INIT:-/etc/init.d/S06exstar-fan}
+                                 # where this file is installed; $0 is not that
+                                 # string when the script is sourced
+PAYLOAD=${FAN_PAYLOAD:-/userdata/exstar/fan}
+MARK=${FAN_MARK:-/tmp/exstar-fan.boot}   # tmpfs: breadcrumbs of THIS boot only
+BOOTLOG=$PAYLOAD/boot.log         # flash: one short line per boot, survives it
+WAIT_MAX=${WAIT_MAX:-120}         # seconds to wait for the fan's sysfs node
+APP_WAIT_MAX=${APP_WAIT_MAX:-180} # seconds to wait for app_tx2 to appear
+
+# Both, always. /var/log here is tmpfs and pstore is empty, so a reboot erases
+# everything the system itself knew: these two files together are the record.
+# Time is uptime, not the wall clock - there is no RTC and no working NTP on
+# this device, so its clock restarts at the image's build date every boot
+# (measured: 2017-08-04).
+note() {
+  local UP
+  read UP _ < /proc/uptime 2>/dev/null
+  UP=${UP%%.*}; num "$UP" || UP=?
+  echo "${UP}s $*" >> "$MARK" 2>/dev/null
+  [ -d "$PAYLOAD" ] && echo "${UP}s $*" >> "$BOOTLOG" 2>/dev/null
+  return 0
+}
+
+num() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+
+# keep the two logs from growing without bound on flash. Checked once per boot,
+# rewritten only when a log has outgrown its budget
+prune() {
+  local F S
+  for F in "$BOOTLOG" "$PAYLOAD/log"; do
+    [ -f "$F" ] || continue
+    S=$(wc -c < "$F" 2>/dev/null)
+    num "$S" || continue
+    [ "$S" -gt 65536 ] || continue
+    tail -n 400 "$F" > "$F.prune" 2>/dev/null && mv "$F.prune" "$F" 2>/dev/null
+    echo "$(wc -c < "$F" 2>/dev/null) bytes kept of $S" >> "$MARK" 2>/dev/null
+  done
+}
+
+# the fan's pwm attribute, found by the name the driver publishes
+fan_node() {
+  local H N
+  for H in /sys/class/hwmon/hwmon*; do
+    read N 2>/dev/null < "$H/name" || continue
+    [ "$N" = pwmfan ] || continue
+    [ -f "$H/pwm1" ] && { echo "$H/pwm1"; return 0; }
+  done
+  [ -f /dev/hwmon/pwm1 ] && { echo /dev/hwmon/pwm1; return 0; }
+  return 1
+}
+
+# the part that is allowed to take its time. Runs detached: rcS never sees it
+spawn() {
+  local i=0 n
+  while :; do
+    n=$(fan_node)
+    [ -n "$n" ] && break
+    i=$((i + 1))
+    [ "$i" -ge "$WAIT_MAX" ] && { note "giveup" "no fan node after ${i}s"; return 0; }
+    sleep 1
+  done
+  note "spawn" "node $n after ${i}s"
+  # `loop`, not `run`: at boot there is nothing to take over from, and `loop`
+  # needs no controlling terminal and no second process to supervise it
+  FAND_DIR=$PAYLOAD /bin/sh "$PAYLOAD/fand" loop
+  note "exited" "loop returned rc=$?"
+}
+
+# Every reason not to start the fan loop, collected in one place. Each one is a
+# line in the boot log - no silent fallbacks, in either direction
+payload_ok() {
+  local ANS
+  REASON=
+  [ -d "$PAYLOAD" ]         || { REASON="no payload directory ($PAYLOAD)"; return 1; }
+  [ -f "$PAYLOAD/enabled" ] || { REASON="not enabled (no $PAYLOAD/enabled)"; return 1; }
+  [ -s "$PAYLOAD/fand" ]    || { REASON="payload missing or zero bytes"; return 1; }
+  grep -q '^# ExStar Silent Fan' "$PAYLOAD/fand" 2>/dev/null \
+                            || { REASON="payload has no fan-loop header, refusing to run it"; return 1; }
+  sh -n "$PAYLOAD/fand" 2>/dev/null \
+                            || { REASON="payload does not parse, refusing to run it"; return 1; }
+  # parsing is not proof: a file cut short at a line boundary parses and runs,
+  # doing nothing at all (measured 2026-11-30 with a 700-byte head of the real
+  # payload - sh -n said nothing and the loop simply was not there). Asking the
+  # payload for its version is proof that the verb dispatch survived, and it
+  # costs one fork at boot
+  ANS=$(FAND_DIR=$PAYLOAD sh "$PAYLOAD/fand" version 2>/dev/null)
+  case "$ANS" in
+    exstar-fand*) return 0 ;;
+    *) REASON="payload did not answer as a fan loop (got: ${ANS:-nothing})"; return 1 ;;
+  esac
+}
+
+# The staged helper is a copy of fanpatch.sh that `persist on` put on flash.
+# Three things are asked of it and all three are lines in the log if they fail:
+# it is there, it parses, and it answers as itself. Parsing alone is not proof -
+# a file cut short at a line boundary parses and then does nothing (measured on
+# the fan loop's payload 2026-11-30), and a boot that ran such a copy would
+# write no line at all, which is the silence this project refuses.
+helper_ok() {
+  local N
+  REASON=
+  [ -f "$PAYLOAD/fanpatch" ] \
+    || { REASON="no helper at $PAYLOAD/fanpatch"; return 1; }
+  [ -s "$PAYLOAD/fanpatch" ] || { REASON="helper is zero bytes"; return 1; }
+  sh -n "$PAYLOAD/fanpatch" 2>/dev/null \
+    || { REASON="helper does not parse, refusing to run it"; return 1; }
+  N=$(FAN_MODE=$PAYLOAD/module sh "$PAYLOAD/fanpatch" status 2>/dev/null \
+      | grep -c '^mode file:')
+  [ "$N" = 1 ] \
+    || { REASON="helper did not answer as fanpatch (status matched $N lines)"; return 1; }
+  return 0
+}
+
+# The part of the newer payload that is allowed to take its time. Detached, for
+# the same reason `spawn` is: rcS waits for a non-.sh script, and app_tx2 comes
+# up somewhere in the boot order this file must not depend on.
+rearm_wait() {
+  local i=0 p ANS RC L
+  if ! helper_ok; then
+    note "rearm" "cannot keep the promise: $REASON"
+    note "rearm" "the module stays unarmed, which is the factory law"
+    return 0
+  fi
+  while :; do
+    p=$(pidof app_tx2)
+    [ -n "$p" ] && break
+    i=$((i + 1))
+    if [ "$i" -ge "$APP_WAIT_MAX" ]; then
+      note "rearm" "giveup: no app_tx2 after ${i}s - the module stays unarmed, which is the factory law"
+      return 0
+    fi
+    sleep 1
+  done
+  note "rearm" "app_tx2 pid $p after ${i}s"
+  # The verb decides everything that can be decided (intent band, file state,
+  # RAM state, one-writer rule) and says it in its own words. Repeating those
+  # checks here would be a second copy that can drift; this only carries the
+  # answer into the log, one line per fact, so a boot can be read afterwards.
+  # FAN_MODE is passed rather than left to the helper's default: the intent must
+  # be the file this boot found, in the directory this boot was pointed at, not
+  # a second hardcoded path that a test or a second install could disagree with.
+  ANS=$(FAN_MODE=$PAYLOAD/module /bin/sh "$PAYLOAD/fanpatch" rearm 2>&1)
+  RC=$?
+  echo "$ANS" | while IFS= read -r L; do
+    [ -n "$L" ] && note "rearm" "$L"
+  done
+  note "rearm" "verb rc=$RC"
+}
+
+case "$1" in
+  _spawn)
+    spawn
+    ;;
+  _rearm)
+    rearm_wait
+    ;;
+  stop)
+    # hand the fan back. The loop's own `stop` is the one that knows how to find
+    # every loop of this instance (by cmdline, not by the pid file), so this asks
+    # it rather than repeating the rule here with a second copy that could drift
+    if [ -s "$PAYLOAD/fand" ]; then
+      FAND_DIR=$PAYLOAD /bin/sh "$PAYLOAD/fand" stop 2>&1
+      note "stop" "asked the payload to stop"
+    else
+      note "stop" "no payload to stop"
+    fi
+    rm -f "$PAYLOAD/pid"
+    ;;
+  restart)
+    "$0" stop
+    sleep 2
+    "$0" start
+    ;;
+  status)
+    echo "installed: $([ -f "$SELF" ] && echo yes || echo no)"
+    echo "enabled:   $([ -f "$PAYLOAD/enabled" ] && echo yes || echo no)"
+    echo "module:    $([ -f "$PAYLOAD/module" ] && echo "on $(tr -dc 0-9 < "$PAYLOAD/module") %" || echo no)"
+    echo "this boot: $(cat "$MARK" 2>/dev/null | tr '\n' '|')"
+    # the loop's own status only exists when the loop's payload is there; asking
+    # a missing file would print a shell error and look like a fault of this
+    # script, which is the one thing a status line must not do
+    if [ -s "$PAYLOAD/fand" ]; then
+      FAND_DIR=$PAYLOAD /bin/sh "$PAYLOAD/fand" status 2>&1
+    else
+      echo "loop:      no payload ($PAYLOAD/fand)"
+    fi
+    ;;
+  *)
+    note "start" "args=$*"
+    prune
+    # Two payloads own the same node in two different ways, and a boot cannot
+    # guess which one a human meant: see the note at the top of this file.
+    if [ -f "$PAYLOAD/module" ] && [ -f "$PAYLOAD/enabled" ]; then
+      note "conflict" "both $PAYLOAD/module and $PAYLOAD/enabled exist - two owners of one node; starting neither, the fan stays the vendor's"
+    elif [ -f "$PAYLOAD/module" ]; then
+      setsid /bin/sh "$SELF" _rearm </dev/null >>"$MARK" 2>&1 &
+      note "armed" "rearm detached, rcS may continue"
+    elif payload_ok; then
+      setsid /bin/sh "$SELF" _spawn </dev/null >>"$MARK" 2>&1 &
+      note "armed" "spawn detached, rcS may continue"
+    else
+      note "skip" "$REASON"
+    fi
+    ;;
+esac
+
+exit 0

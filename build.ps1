@@ -130,6 +130,28 @@ foreach ($m in $managerMods) {
     $rc += "MOD_$upper RCDATA `"$dllEsc`""
     $rc += "MOD_${upper}_INI RCDATA `"$iniEsc`""
 }
+# the persistent fan payload: four shell files that install on the scanner. They
+# go into the exe like the module binaries do, because the release is one file.
+# Checked here rather than on the device, since the failure each guard stands for
+# is a scanner that boots differently: busybox ash reads a CRLF script as a broken
+# command on every line, `sh -n` passes on a zero-byte file (both measured on the
+# device 2026-11-30), and the manager ships these exact bytes - the release check
+# is that what lands in /userdata/exstar/fan cmp-matches tools\fan.
+$fFanPayload = @(
+    @{ res = 'FAND';         file = 'tools\fan\fand.sh' }
+    @{ res = 'FAN_LAUNCHER'; file = 'tools\fan\S06exstar-fan' }
+    @{ res = 'FANINST';      file = 'tools\fan\faninst.sh' }
+    @{ res = 'FANPATCH';     file = 'tools\fan\fanpatch.sh' }
+)
+foreach ($p in $fFanPayload) {
+    $pf = Join-Path $root $p.file
+    if (-not (Test-Path -LiteralPath $pf)) { throw "$($p.file) is missing: the exe would have no fan payload to install" }
+    $pb = [IO.File]::ReadAllBytes($pf)
+    if ($pb.Length -eq 0) { throw "$($p.file) is empty: an installed zero-byte payload boots as nothing at all" }
+    if ($pb -contains 13) { throw "$($p.file) contains CR: the scanner's shell cannot run it (tools/fan/* is pinned to eol=lf)" }
+    $rc += "$($p.res) RCDATA `"$rcEsc\\$($p.file.Replace('\', '\\'))`""
+    '  fan payload: {0,-13} {1,6} bytes sha256={2}' -f $p.res, $pb.Length, (Get-FileHash -LiteralPath $pf -Algorithm SHA256).Hash
+}
 Set-Content -LiteralPath (Join-Path $root 'build\manager.rc') -Value $rc -Encoding ASCII
 
 $steps = [System.Collections.Generic.List[string]]::new()

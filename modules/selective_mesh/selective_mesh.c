@@ -2359,8 +2359,9 @@ static void sceneProbe(int idx, void *a0, void *a1, void *a2, void *a3,
  * never populated and neither `sceneHideDecide` nor `sceneNodeDecide`
  * ever decides anything.  Both fail open, cost nothing when the shape
  * does not appear, and would filter a vendor build that does send it.
- * Whether to remove this or to re-apply the eye state after the
- * environment switch is the open A/C decision in docs/ROADMAP.md.
+ * Keeping a hidden scan hidden on the viewport after the environment
+ * switch is the separate `eye_reapply` path below, off by default since
+ * 1.6.1 - selective_mesh.ini and ARCHITECTURE.md component E state why.
  *
  * The eye icon tells the scene about itself, and this build does it through
  * `SetModelNodesVisible`, one command per model - `SetModelsVisible` only

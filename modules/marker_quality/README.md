@@ -3,9 +3,8 @@
 > **Artifact, self-contained.** Everything needed to understand, verify or
 > continue this module without external context is in this file; the full
 > reverse-engineering trail is
-> [docs/research/marker-pipeline.md](../../docs/research/marker-pipeline.md)
-> and the calibration dataset behind the thresholds is
-> [docs/research/marker-quality-status-2026-11-09.md](../../docs/research/marker-quality-status-2026-11-09.md).
+> [docs/research/marker-pipeline.md](../../docs/research/marker-pipeline.md),
+> and the measured basis of the thresholds is quoted under *Behavior* below.
 
 **TL;DR for a cold reader**
 
@@ -240,3 +239,13 @@ Hence the three independent gates — observation count, position RMS and
 direction coverage — instead of a single "frames seen" counter, and a
 green that latches: once a marker contributed a stable pose to the
 solution, downgrading the color afterwards would only fight the user.
+
+The thresholds are those measurements, not guesses. A short live scan with
+good markers (2026-11-09, `verbose` calibration report): spread
+0.023..0.052 mm, devAvg 0.02..0.05 mm, devMax below 0.5 mm, 300..1500
+frames, 4..8 supported directions, maxAng 40..97 degrees. Poor markers in
+the same scan: spread 0.38..0.65 mm - a clear separation at about 0.1 mm,
+which is why `green_spread_um` sits at 100. Run through the tier logic at
+those numbers: 32 green / 26 yellow / 12 red. World centres were stable to
+0.02-0.05 mm, so the signal is the marker's own observation quality and not
+the pose solver's noise.

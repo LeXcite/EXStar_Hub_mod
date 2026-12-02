@@ -91,20 +91,35 @@ or Wi-Fi, temperatures, battery, fan speed, access-point channel and a
 session activity journal. Polling is strictly read-only and the scanner
 stays fully usable while the page is open.
 
-Since 2.1.0 two controls on the page are live. The Smart Fan card is a
-module, not a control panel: its switch turns our fan loop on (it holds the
-SoC temperature in RAM, ramps smoothly, never asks for less than the duty
-this fan can start from, and restarts the fan if it ever finds it standing
-still) or off (the factory curve owns the fan again). The card itself only
-reports - rpm, duty, mode, and the fan's measured start band - plus a
-"Calibrate fan" button that measures the fan actually fitted, by stopping it
-and cold-starting it until a duty starts it every time. The Network card
-offers "AP restart" and "Channels 36-48" (make the access point visible to
-locally sold phones). Each control asks for confirmation first, runs exactly
-the documented command-line verb, and a scanner reboot puts everything back
-the factory way. There is no AP on/off switch on purpose - switching the
+Since 2.1.0 two controls on the page are live. The Silent Fan card is a
+module, not a control panel: one switch and what the poll measured, nothing
+to type. ON rescales the vendor's own fan control law down to a quiet idle
+duty and arms that in the running app - one instruction word of the law is
+redirected into a small block that rewrites the duty the law has just
+computed. The vendor stays the only writer of the fan node and the curve
+keeps its shape: never louder than the vendor at any temperature, and the
+same 100 % where the stock law asks for 100 %. OFF is the stock machine: the
+hold is dropped and the factory bytes go back on flash. A scanner whose app
+is patched re-arms itself at boot with no PC on the cable, and the card says
+which of the two will arm it after a reboot.
+
+What the card reports is rpm, the duty that actually holds it, whoever
+physically owns the node, and two staircases on one plot - the stock law and
+ours - so what the quiet costs is visible. It says "patched, not armed" when
+that is the state, and FANBLOCKED when a high duty produces no rotation.
+
+The Network card offers "AP restart" and "Channels 36-48" (make the access
+point visible to locally sold phones). Each control asks for confirmation
+first, runs exactly the documented command-line verb, and only one action
+runs at a time. There is no AP on/off switch on purpose - switching the
 access point off over the access point would cut the very connection the
 click travels on.
+
+What a reboot gives back depends on what was armed: a duty held in RAM, and
+the older loop that lives in /tmp, are gone with it; a patched app_tx2 and a
+boot promise stay until the switch - or --scanner-fan unpatch / persist-off -
+takes them back, and the card names the state it is in rather than letting
+one word cover both.
 
 Uninstall
 ---------
@@ -126,11 +141,55 @@ selective_mesh.
   Scanner tools (talk to the device over Wi-Fi or USB, need the
   optional "OpenSSH Client" feature; the Scanner page drives exactly
   these):
-  ExStarModManager_<version>.exe --scanner-fan status|apply|stop|learn|restore|probe
-      [--fan-curve pid|auto|fixed|off] [--fan-start 44] [--fan-full 47]
+  ExStarModManager_<version>.exe --scanner-fan status|apply|stop|duty|learn|restore|probe|install|uninstall|purge|patch|patch-status|unpatch|live|arm|disarm|rearm|persist-on|persist-off|persist-status
+      [--fan-curve pid|auto|fixed|off|manual] [--fan-start 44] [--fan-full 47]
       [--fan-min 72] [--fan-kick 200] [--scanner-ip 192.168.40.3]
+      duty [--fan-duty 35] moves what a running loop holds, inside one poll,
+      through the same ramp; --fan-curve pid on it gives the curve back
       learn measures the fitted fan (stop, sweep, cold-start candidates until
       one always starts) and keeps the result in /tmp/exstar_fan.cal
+      install puts the same loop on flash so the scanner boots with it
+      (/userdata/exstar/fan + /etc/init.d/S06exstar-fan); the loop runs its
+      own self-test on the device first and is NOT armed unless it passes, so
+      a failure leaves the vendor in charge at boot as well as now. The fan
+      runs at full speed for that test, about half a minute.
+      uninstall takes it off boot and keeps /userdata/exstar/fan - settings,
+      log and the calibration measured on this scanner; purge is the only
+      verb that removes the calibration
+      status reports that in two states, not one: "persistent: yes, active"
+      (ours at boot and holding the fan now), "yes, not running" (armed, and
+      `stop` or a vendor hold has the fan), "no (RAM only)" (a reboot gives
+      the fan back). The Scanner page's fan card carries the same line.
+   The control-law verbs - what the Silent Fan card's switch runs (these
+   replace the vendor's fan curve INSIDE the vendor's own program; the
+   shell-loop family above predates them and stays valid):
+       patch swaps /shining3d/app_tx2 for the same bytes with one word of
+       the control law redirected into a gap in the same binary. The factory
+       program is kept as app_tx2.orig and both shapes are sha-checked
+       before and after; a binary this build does not know is refused.
+       live writes the same word into the app_tx2 that is RUNNING now: a
+       file swap cannot reach a process whose code was mapped before it,
+       and this vendor restarts app_tx2 only by rebooting the scanner.
+       arm holds the fan at an idle duty (--fan-duty, 18..40, measured
+       default 25): ours only rescales the duty the vendor's law just
+       computed, eases +16/-8 % a tick, and asks the same 100 % at 45 C,
+       so the machine is never quieter under heat than the vendor's own.
+       disarm drops the hold within one tick; a reboot always disarms.
+       rearm puts the hold back after a boot and never writes code.
+       persist-on/persist-off promise the scanner's next boot to arm it
+       (or take the promise back), persist-status reads the promise.
+       persist-on is what makes the promise real: it installs the boot
+       launcher at /etc/init.d/S06exstar-fan (the same file the loop
+       uses, so only one of them can own the fan), stages the helper and
+       writes the intent LAST - the intent is the only thing a boot acts
+       on, so it never exists without the two things that carry it. It
+       refuses to overwrite a boot script this project did not write.
+       A boot that finds BOTH payloads starts neither and says so in one
+       line: two owners of one fan is not something it will guess about.
+       unpatch restores the factory bytes, the running code and clears
+       memory and both intents - the stock machine, byte for byte.
+       The card's ON is exactly: stop && patch && live && arm &&
+       persist-on; OFF is disarm && unpatch.
   ExStarModManager_<version>.exe --scanner-wifi status|restart|fix|rollback
       [--scanner-ip 192.168.40.3]
 

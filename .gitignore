@@ -24,6 +24,10 @@ Artboard 1.jpg
 *.lib
 *.pdb
 
+# Python helpers under tools/
+__pycache__/
+*.pyc
+
 # IDE
 .vs/
 .vscode/

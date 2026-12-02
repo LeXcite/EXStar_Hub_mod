@@ -116,13 +116,12 @@ host and all modules are embedded as resources):
 * **Scanner dashboard** (since 2.0.0): the Scanner page shows the scanner
   live - a KPI row (link quality with transport and ping, SoC temperature,
   battery) above six cards: *Thermal map* (SoC, girder and the snr sensors),
-  *Smart Fan* (fan rpm / duty / mode and, since 2.1.0, **live control as a
-  module**: the switch is the whole control surface - on runs our smooth
-  loop in RAM, off leaves the vendor curve alone - plus a **Calibrate fan**
-  button that measures the fan actually fitted and derives the anti-stall
-  floor from it, and the fan's own measured start band (where it stops turning,
-  how far above that a cold start is a coin toss, the floor the loop will not
-  go under); no sliders, on purpose), *Battery* (SQ52205 gauge: charge,
+  *Silent Fan* (fan rpm, the duty that holds it, whoever physically owns the
+  node, and - since 2.1.0 - **control as a module** whose switch is the whole
+  control surface: ON scales the vendor's own control law down to a quiet idle
+  duty and arms it in the running app, OFF is the stock machine, and a patched
+  scanner re-arms itself at boot with no PC on the cable; see
+  [scanner-fan-control.md](docs/scanner-fan-control.md)), *Battery* (SQ52205 gauge: charge,
   voltage, current), *Network*
   (Wi-Fi AP state, channel with local-whitelist check, link quality, and
   since 2.1.0 **AP restart** and **Channels 36-48** buttons), *Device*
@@ -165,16 +164,31 @@ ExStarModManager.exe --remove  --modules id1,id2
 ExStarModManager.exe --restore
 ExStarModManager.exe --zoom 1.5        # GUI only: force UI scale 1.0..4.0
 ExStarModManager.exe --scanner-wifi  status|restart|fix|rollback [--scanner-ip 192.168.42.3] [--scanner-channels 36,40,44,48] [--scanner-pass ...]
-ExStarModManager.exe --scanner-fan   status|apply|stop|learn|restore|probe [--scanner-ip ...]
-ExStarModManager.exe --scanner-fan   apply [--fan-curve pid|auto|fixed|off] [--fan-start 44] [--fan-full 47] [--fan-min 72]
+ExStarModManager.exe --scanner-fan   patch-status|patch|live|arm|disarm|rearm|persist-on|persist-off|persist-status|unpatch [--fan-duty 25] [--scanner-ip ...]
+ExStarModManager.exe --scanner-fan   status|apply|stop|duty|learn|restore|probe|install|uninstall|purge [--scanner-ip ...]
+ExStarModManager.exe --scanner-fan   apply [--fan-curve pid|auto|fixed|off|manual] [--fan-start 44] [--fan-full 47] [--fan-min 72]
+ExStarModManager.exe --scanner-fan   duty --fan-duty 35            # move a running duty
+ExStarModManager.exe --scanner-fan   duty --fan-curve pid          # release it back to the curve
 ExStarModManager.exe --scanner-fan   learn [--fan-cal-apply keep|no|yes] [--fan-cal-confirm 3]
 ```
 
-`--fan-curve pid` (what the Smart Fan switch runs) holds `--fan-start` with a
-feed-forward line plus PI trim, a filtered temperature and a 20 PWM/s slew
-limit, and never asks for less than `--fan-min`; `auto`, `fixed` and `off` are
-the plain shapes for hand-tuning. What is running lives on the device
-(`/tmp/exstar_fan.mode`) and is shown back on the card.
+The first `--scanner-fan` line is the **Silent Fan module**: what the card's
+switch runs, in the same order (`ON` is `stop && patch && live && arm --fan-duty
+N && persist-on`, `OFF` is `disarm && unpatch`). It changes one instruction word
+of the vendor's control law and rescales the duty that law computes, so the fan
+is never louder than the vendor at any temperature and never cooler at the top
+of the ramp; `arm` is three bytes in RAM, `patch` is the only step that writes
+flash, and it accepts nothing but the byte-exact factory build. The rest of the
+lines are the older shell-loop modes, which keep the same RAM-only rules and the
+same rollback by reboot.
+
+`--fan-curve pid` (a loop mode) holds `--fan-start` with a feed-forward line plus
+PI trim, a filtered temperature and a 20 PWM/s slew limit, and never asks for
+less than `--fan-min`; `auto`, `fixed` and `off` are the plain shapes for
+hand-tuning, and `manual` holds a typed duty. What is running lives on the device
+(`/tmp/exstar_fan.mode`, re-read by the loop every tick) and is shown back on the
+card - which is why `duty` changes a running loop inside one poll instead of
+restarting it.
 
 `--scanner-fan learn` measures the fan that is fitted: it stops the fan, then
 starts it again from a standstill at duty after duty to bracket where it begins
@@ -183,11 +197,45 @@ time - because this fan's start duty is a probability and not a number, and a
 fan *held* at a duty it cannot start at stops accepting duty at all (measured:
 0 rpm at 66/255, then 0 rpm at 255/255, starting again once the power had been
 taken away). So every point is its own cold start, which costs a coast-down per
-point: about three minutes with the defaults. The card shows the point being
-held while it runs. The result (`KICK`, `MARG`, `FLOOR`, `RPM`) is left in
-`/tmp/exstar_fan.cal`, the card's band shows it as *measured*, and the loop's
-floor and anti-stall rescue are derived from it. Nothing here touches flash: a
-reboot restores the vendor curve and clears the record.
+point: about three minutes with the defaults. The result (`KICK`, `MARG`,
+`FLOOR`, `RPM`) is left in `/tmp/exstar_fan.cal`, and the loop's floor and
+anti-stall rescue are derived from it. Nothing here touches flash: a reboot
+restores the vendor curve and clears the record. It is also the measurement
+behind the module's idle-duty band (18..40 %).
+
+`--scanner-fan install` is the loop's verb that touches flash: a payload in
+`/userdata/exstar/fan` plus the launcher at `/etc/init.d/S06exstar-fan`, which
+runs 14 s into boot - before the vendor's
+`app_tx2` puts its curve on the fan at +15 s. The three files it needs are
+embedded in this exe and staged to `/tmp/exstar.fand`, and the installer on the
+device decides the order: verify, write the payload, run the loop's own
+self-test, arm the launcher. A loop that does not measure what it promises
+during that test is not armed - nothing is written to `/etc` and the enable flag
+is removed, so the fan stays with the vendor at boot exactly as it does now.
+`uninstall` takes that back and keeps `/userdata/exstar/fan` (settings, log,
+calibration, for a reinstall); `purge` is the one verb that removes the
+calibration too. Both `status` and the card name two facts instead of one -
+`persistent: yes, active`, `persistent: yes, not running`, `persistent: no
+(RAM only)` - because `stop` leaves the mode armed, and one word would have to
+lie about that. What a deliberately broken payload does at boot is measured in
+[scanner-fan-control.md](docs/scanner-fan-control.md): nothing survives it that a
+reboot cannot undo.
+
+The duty node on this device is **shared**: the vendor's `app_tx2` writes its
+own duty to it about once a second and last writer wins, so a duty is a request
+that has to be repeated, not a state. That is the whole reason the module lives
+inside the vendor's binary instead of next to it. A second writer can win the
+node - but it cannot keep it: one 10-40 ms excursion per vendor second is the
+floor of any loop, however tuned, and a loop that eases back to a quiet floor
+while the vendor sits higher opens a gap the fan answers once a second (the
+measured 1650 <-> 2300 rpm pump that reads as "the fan tries to stop, then speeds
+up"). The module leaves exactly one writer, running factory code, and changes the
+number it asks for. The loop modes still race: they hold one PWM above the vendor
+while it is speaking and release to the measured floor only after
+`--fan-release` ms of silence, and a **manual** duty is re-asserted every 40 ms
+rather than chased, so the vendor's number cannot live on the node long enough
+for the fan to answer it. Offsets, the byte-level derivation and every measurement
+are in [scanner-fan-control.md](docs/scanner-fan-control.md).
 
 Everything the manager places is recorded in `<app>\exstar_mods.state`, so
 *restore stock* deletes exactly its own files - and never touches a foreign
@@ -247,9 +295,6 @@ Reverse-engineering protocols behind the features
 * [zoom-fit-optimization.md](docs/research/zoom-fit-optimization.md) — the
   zoom-optimization mode behind "Zoom to Fit" - the research behind the
   retired fitfill, and with it a map of the vendor's fit pipeline;
-* [batch-2026-11-17-status.md](docs/research/batch-2026-11-17-status.md) —
-  dated journal of the fps/laser50/fitfill batch (deploys, the caption
-  v1.0.0 catalog bug and its fix, module merge, code revision);
 * [update-2.1.0-10-migration.md](docs/research/update-2.1.0-10-migration.md)
   — offline-validation + byte-parity methodology for vendor updates, and
   the 2.1.0-10 migration record (zero code changes, one deploy-hygiene
@@ -259,8 +304,8 @@ Reverse-engineering protocols behind the features
   dashboard (kernel nodes, vendor log keys, wifi_control state, thermal
   trips) and its full live verification.
 
-What is shipped and what is planned next (the borrowed-capabilities port
-batch): [docs/ROADMAP.md](docs/ROADMAP.md).
+What is shipped, what is still open, and what was deliberately rejected:
+[docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Requirements
 
